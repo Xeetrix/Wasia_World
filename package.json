@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
+    "@supabase/supabase-js": "^2.120.0",
     "@types/web-push": "^3.6.4",
     "lucide-react": "^0.546.0",
     "motion": "^14.14.0",

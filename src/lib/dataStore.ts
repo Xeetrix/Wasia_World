@@ -2,12 +2,52 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { cache } from 'react';
+import { after } from 'next/server';
 import { BRAND_SHEET_NAME } from './brand';
 import { EMPTY_SETTINGS } from './seedData';
 import { normalizeRole, resolvePermissionsForEmployee } from './permissions';
 import { validatePartnerSettlementPayment } from './finance';
 import { isVapidConfigured, sendPushBroadcast, type PushBroadcastResult } from './push';
 import { isAllowedPaymentMethod, isSafeWebhookUrl, maskApplicantName, normalizeDigits } from './security';
+import { isSupabaseConfigured, uploadPublicMediaToSupabase } from './supabaseServer';
+import {
+  sbBulkUpsertRows,
+  sbClearDemoTables,
+  sbDeleteRow,
+  sbEnqueueSyncFailure,
+  sbFetchAdminBundleRaw,
+  sbFetchAiTeamWorkspaceRaw,
+  sbFetchEmployeesRaw,
+  sbFetchPublicBundleRaw,
+  sbFetchPushSubscribersRaw,
+  sbFetchSingleRow,
+  sbFetchTrackingCandidate,
+  sbGetCoreTableCounts,
+  sbGetSyncQueueSummary,
+  sbListRetryableSyncRows,
+  sbUpdateSyncQueueRow,
+  sbUpsertMediaAsset,
+  sbUpsertRow,
+  toSupabaseAiKnowledgeRow,
+  toSupabaseAiTaskRow,
+  toSupabaseAttendanceRow,
+  toSupabaseAuditLogRow,
+  toSupabaseBlogRow,
+  toSupabaseCallingQueueRow,
+  toSupabaseCountryRow,
+  toSupabaseEmployeeRow,
+  toSupabaseLeadRow,
+  toSupabaseMarketingRow,
+  toSupabaseNoticeRow,
+  toSupabasePartnerLedgerRow,
+  toSupabasePartnerRow,
+  toSupabasePaymentRow,
+  toSupabasePushSubscriberRow,
+  toSupabaseStoryRow,
+  toSupabaseStudentRow,
+  type SupabaseCoreTable,
+  type SyncQueueRow,
+} from './supabaseStore';
 import {
   extractDriveFileId,
   normalizeDriveImageUrl,
@@ -179,20 +219,129 @@ export function isStrictPersistenceEnvironment(env: NodeJS.ProcessEnv = process.
   );
 }
 
+export function isPersistentBackendConnected(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isSupabaseConfigured(env) || isAppsScriptConnected(env);
+}
+
 /**
  * Prevents serverless deployments (e.g. Vercel) from silently falling back to ephemeral /tmp storage
  * and returning a false "Saved successfully" toast when remote database env vars are missing.
  */
 export function assertPersistentBackendForWrite(env: NodeJS.ProcessEnv = process.env): void {
-  const connected = isAppsScriptConnected(env);
+  const connected = isPersistentBackendConnected(env);
   if (!connected && isStrictPersistenceEnvironment(env)) {
     console.error(
-      '[DataStore] Write blocked on serverless deployment: APPS_SCRIPT_URL or APPS_SCRIPT_SECRET/API_SECRET is missing in environment variables.'
+      '[DataStore] Write blocked on serverless deployment: Neither Supabase nor Google Apps Script is configured in environment variables.'
     );
     throw new Error(
       'Changes could not be saved because the live database connection is not active on this server.'
     );
   }
+}
+
+/**
+ * Executes a non-blocking background task safely inside Next.js Request lifecycle (via `after()`)
+ * with an automatic floating-promise fallback for scripts and unit tests.
+ */
+function runInBackground(task: () => Promise<void>): void {
+  const safeRun = async () => {
+    try {
+      await task();
+    } catch (err) {
+      console.error('[HybridSync] Background task failed:', err);
+    }
+  };
+  try {
+    after(safeRun);
+  } catch {
+    void safeRun();
+  }
+}
+
+/**
+ * Dispatches a one-way background backup write to Google Sheets when Supabase is primary.
+ * Never blocks the user response; any failure is queued into `sync_queue` for 1-click retry.
+ */
+function dispatchSheetBackupNonBlocking(opts: {
+  action: string;
+  tabName: string;
+  recordId: string;
+  payload: unknown;
+}): void {
+  if (!isAppsScriptConnected()) return;
+  runInBackground(async () => {
+    try {
+      await callAppsScriptPost(opts.action, opts.payload);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      console.warn(`[HybridSync] Sheet backup queued for retry (${opts.action}):`, errorMessage);
+      const safePayload: Record<string, unknown> =
+        Array.isArray(opts.payload)
+          ? { items: opts.payload }
+          : opts.payload && typeof opts.payload === 'object'
+          ? (opts.payload as Record<string, unknown>)
+          : { value: opts.payload };
+      await sbEnqueueSyncFailure({
+        targetType: 'sheet',
+        action: opts.action,
+        tabName: opts.tabName,
+        recordId: opts.recordId,
+        payload: safePayload,
+        errorMessage,
+      });
+    }
+  });
+}
+
+/**
+ * Writes an entity upsert to Supabase Primary (instant) + queues Google Sheet background backup.
+ * Falls back transparently to synchronous Apps Script POST if Supabase is not configured yet.
+ */
+async function persistEntityUpsert(opts: {
+  table: SupabaseCoreTable;
+  supabaseRow: Record<string, unknown>;
+  sheetAction: string;
+  sheetTabName: string;
+  recordId: string;
+  sheetPayload: unknown;
+}): Promise<void> {
+  assertPersistentBackendForWrite();
+  if (isSupabaseConfigured()) {
+    await sbUpsertRow(opts.table, opts.supabaseRow);
+    dispatchSheetBackupNonBlocking({
+      action: opts.sheetAction,
+      tabName: opts.sheetTabName,
+      recordId: opts.recordId,
+      payload: opts.sheetPayload,
+    });
+    return;
+  }
+  await callAppsScriptPost(opts.sheetAction, opts.sheetPayload);
+}
+
+/**
+ * Deletes an entity from Supabase Primary (instant) + queues Google Sheet background delete.
+ * Falls back transparently to synchronous Apps Script POST if Supabase is not configured yet.
+ */
+async function persistEntityDelete(opts: {
+  table: SupabaseCoreTable;
+  sheetTabName: string;
+  idKey: string;
+  idValue: string;
+}): Promise<void> {
+  assertPersistentBackendForWrite();
+  const deletePayload = { tab: opts.sheetTabName, id_key: opts.idKey, id_value: opts.idValue };
+  if (isSupabaseConfigured()) {
+    await sbDeleteRow(opts.table, opts.idValue);
+    dispatchSheetBackupNonBlocking({
+      action: 'delete_row',
+      tabName: opts.sheetTabName,
+      recordId: opts.idValue,
+      payload: deletePayload,
+    });
+    return;
+  }
+  await callAppsScriptPost('delete_row', deletePayload);
 }
 
 export interface SchemaTabAudit {
@@ -797,7 +946,19 @@ export async function recordAuditLog(entry: {
   };
   db.auditLogs = [audit, ...db.auditLogs].slice(0, 200);
   persistLocalDb(db);
-  if (isAppsScriptConnected()) {
+  if (isSupabaseConfigured()) {
+    try {
+      await sbUpsertRow('audit_logs', toSupabaseAuditLogRow(audit));
+    } catch {
+      // Non-blocking audit write
+    }
+    dispatchSheetBackupNonBlocking({
+      action: 'log_audit',
+      tabName: 'AuditLogs',
+      recordId: audit.audit_id,
+      payload: audit,
+    });
+  } else if (isAppsScriptConnected()) {
     try {
       await callAppsScriptPost('log_audit', audit);
     } catch {
@@ -891,6 +1052,41 @@ async function fetchPublicBundleFresh(): Promise<PublicBundleData> {
   publicBundleInFlight = (async () => {
     const db = loadLocalDb();
 
+    // 1. Primary ultra-fast read: Supabase PostgreSQL
+    if (isSupabaseConfigured()) {
+      const sbRaw = await sbFetchPublicBundleRaw();
+      if (sbRaw) {
+        const settings = Array.isArray(sbRaw.settings)
+          ? parseSettingsRows(sbRaw.settings)
+          : db.settings;
+        const countries = mergeRemoteCollection(sbRaw.countries, [], normalizeCountry);
+        const notices = mergeRemoteCollection(sbRaw.notices, [], normalizeNotice);
+        const blogs = mergeRemoteCollection(sbRaw.blogs, [], normalizeBlog);
+        const successStories = mergeRemoteCollection(
+          sbRaw.successStories,
+          [],
+          normalizeSuccessStory
+        );
+
+        const result: PublicBundleData = {
+          settings,
+          countries: countries.filter((c) => c.status === 'Active'),
+          notices: notices.filter((n) => n.status === 'Published'),
+          blogs: blogs.filter((b) => b.status === 'Published'),
+          successStories: successStories.filter((s) => s.status !== 'Draft'),
+          connected: true,
+        };
+        const now = Date.now();
+        publicBundleCache = {
+          data: result,
+          freshUntil: now + PUBLIC_CACHE_FRESH_MS,
+          staleUntil: now + PUBLIC_CACHE_STALE_MS,
+        };
+        return result;
+      }
+    }
+
+    // 2. Fallback read: Google Apps Script (when Supabase is not yet configured)
     if (isAppsScriptConnected()) {
       const remote = await callAppsScriptGet<{
         settings?: Array<Record<string, unknown>>;
@@ -954,7 +1150,7 @@ async function fetchPublicBundleFresh(): Promise<PublicBundleData> {
  * - Instantly invalidated on every Admin CMS/Settings write
  */
 export const getPublicBundle = cache(async (): Promise<PublicBundleData> => {
-  if (!isAppsScriptConnected()) {
+  if (!isPersistentBackendConnected()) {
     return fetchPublicBundleFresh();
   }
   const now = Date.now();
@@ -973,10 +1169,56 @@ export async function getAdminBundle() {
   const db = loadLocalDb();
   let syncDiagnostics: SyncDiagnostics = {
     status: 'local',
-    message: 'Clean local store active (connect APPS_SCRIPT_URL + APPS_SCRIPT_SECRET for live Google Sheets sync).',
+    message: 'Clean local store active (connect Supabase or APPS_SCRIPT_URL for live persistence).',
     checkedAt: new Date().toISOString(),
   };
 
+  // 1. Primary ultra-fast read: Supabase PostgreSQL
+  if (isSupabaseConfigured()) {
+    const startedAt = Date.now();
+    const sbRaw = await sbFetchAdminBundleRaw();
+    if (sbRaw) {
+      const sheetBackupActive = isAppsScriptConnected();
+      return {
+        connected: true,
+        syncDiagnostics: {
+          status: 'connected' as const,
+          message: sheetBackupActive
+            ? 'Supabase PostgreSQL Primary active + Google Sheet & Drive automatic background backup connected.'
+            : 'Supabase PostgreSQL Primary active (configure APPS_SCRIPT_URL + APPS_SCRIPT_SECRET for Google Sheet backup).',
+          checkedAt: new Date().toISOString(),
+          latencyMs: Date.now() - startedAt,
+        },
+        settings: Array.isArray(sbRaw.settings)
+          ? parseSettingsRows(sbRaw.settings)
+          : db.settings,
+        countries: mergeRemoteCollection(sbRaw.countries, [], normalizeCountry),
+        leads: mergeRemoteCollection(sbRaw.leads, [], normalizeLead),
+        students: mergeRemoteCollection(sbRaw.students, [], normalizeStudent),
+        partners: mergeRemoteCollection<Partner>(sbRaw.partners, []),
+        partnerLedger: mergeRemoteCollection<PartnerLedgerEntry>(sbRaw.partnerLedger, []),
+        payments: mergeRemoteCollection<PaymentRecord>(sbRaw.payments, []),
+        notices: mergeRemoteCollection(sbRaw.notices, [], normalizeNotice),
+        blogs: mergeRemoteCollection(sbRaw.blogs, [], normalizeBlog),
+        successStories: mergeRemoteCollection(sbRaw.successStories, [], normalizeSuccessStory),
+        employees: mergeRemoteCollection(sbRaw.employees, [], normalizeEmployee),
+        attendance: mergeRemoteCollection<AttendanceLog>(sbRaw.attendance, []),
+        marketing: mergeRemoteCollection<MarketingPost>(sbRaw.marketing, []),
+        pushSubscribers: mergeRemoteCollection<PushSubscriptionRecord>(sbRaw.pushSubscribers, []),
+        auditLogs: mergeRemoteCollection<AuditLogEntry>(sbRaw.auditLogs, []),
+        automationLogs: db.automationLogs,
+        aiTasks: mergeRemoteCollection(sbRaw.aiTasks, [], normalizeAiTask),
+        callingQueue: mergeRemoteCollection(sbRaw.callingQueue, [], normalizeCallingQueueItem),
+        aiKnowledgeBase: mergeRemoteCollection(
+          sbRaw.aiKnowledgeBase,
+          [],
+          normalizeAiKnowledgeEntry
+        ),
+      };
+    }
+  }
+
+  // 2. Fallback read: Google Apps Script
   if (isAppsScriptConnected()) {
     const { data: remote, diagnostics } = await callAppsScriptGetWithDiag<
       Record<string, unknown[]>
@@ -1046,6 +1288,39 @@ export async function trackApplicationByQuery(rawQuery: string): Promise<PublicT
 
   const db = loadLocalDb();
 
+  // 1. Primary ultra-fast tracking lookup: Supabase PostgreSQL
+  if (isSupabaseConfigured()) {
+    const candidate = await sbFetchTrackingCandidate(cleaned);
+    if (!candidate) return null;
+    if (candidate.source === 'student') {
+      const s = normalizeStudent(candidate.row);
+      return {
+        reference_id: s.student_id,
+        applicant_masked: maskApplicantName(s.full_name || 'Applicant'),
+        target_country: s.target_country,
+        visa_type: s.visa_type,
+        institution_or_track: s.university_or_employer || s.visa_type || 'Counselling File',
+        current_stage: s.current_stage,
+        status_note_public:
+          s.status_note_public ||
+          'Your file is actively being processed by your assigned counsellor.',
+        updated_at: s.updated_at || new Date().toISOString(),
+      };
+    }
+    const l = normalizeLead(candidate.row);
+    return {
+      reference_id: l.lead_id,
+      applicant_masked: maskApplicantName(l.full_name || 'Applicant'),
+      target_country: l.target_country,
+      visa_type: l.visa_category,
+      institution_or_track: l.visa_category || 'Counselling File',
+      current_stage: l.stage,
+      status_note_public: `Your assessment dossier is currently in the "${l.stage}" stage with our ${l.target_country} desk.`,
+      updated_at: l.updated_at || new Date().toISOString(),
+    };
+  }
+
+  // 2. Fallback tracking lookup: Google Apps Script
   if (isAppsScriptConnected()) {
     const remote = await callAppsScriptGet<Record<string, string>>(
       'track',
@@ -1157,9 +1432,16 @@ export async function createLeadRecord(input: {
     updated_at: now,
   };
 
-  await callAppsScriptPost('create_lead', {
-    ...newLead,
-    notes_log_json: JSON.stringify(newLead.notes_log || []),
+  await persistEntityUpsert({
+    table: 'leads',
+    supabaseRow: toSupabaseLeadRow(newLead),
+    sheetAction: 'create_lead',
+    sheetTabName: 'Leads',
+    recordId: newLead.lead_id,
+    sheetPayload: {
+      ...newLead,
+      notes_log_json: JSON.stringify(newLead.notes_log || []),
+    },
   });
 
   db.leads.unshift(newLead);
@@ -1176,7 +1458,10 @@ export async function createLeadRecord(input: {
 export async function updateLeadRecord(updated: Partial<Lead> & { lead_id: string }): Promise<Lead | null> {
   const db = loadLocalDb();
   let existing = db.leads.find((l) => l.lead_id === updated.lead_id);
-  if (!existing && isAppsScriptConnected()) {
+  if (!existing && isSupabaseConfigured()) {
+    const sbRow = await sbFetchSingleRow('leads', updated.lead_id);
+    if (sbRow) existing = normalizeLead(sbRow);
+  } else if (!existing && isAppsScriptConnected()) {
     const remoteLeads = await callAppsScriptGet<Array<Record<string, unknown>>>('Leads', undefined, {
       noStore: true,
     });
@@ -1193,9 +1478,16 @@ export async function updateLeadRecord(updated: Partial<Lead> & { lead_id: strin
     updated_at: new Date().toISOString(),
   };
 
-  await callAppsScriptPost('upsert_lead', {
-    ...nextLead,
-    notes_log_json: JSON.stringify(nextLead.notes_log || []),
+  await persistEntityUpsert({
+    table: 'leads',
+    supabaseRow: toSupabaseLeadRow(nextLead),
+    sheetAction: 'upsert_lead',
+    sheetTabName: 'Leads',
+    recordId: nextLead.lead_id,
+    sheetPayload: {
+      ...nextLead,
+      notes_log_json: JSON.stringify(nextLead.notes_log || []),
+    },
   });
 
   const idx = db.leads.findIndex((l) => l.lead_id === nextLead.lead_id);
@@ -1222,7 +1514,12 @@ export async function updateLeadRecord(updated: Partial<Lead> & { lead_id: strin
 
 export async function deleteLeadRecord(leadId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Leads', id_key: 'lead_id', id_value: leadId });
+  await persistEntityDelete({
+    table: 'leads',
+    sheetTabName: 'Leads',
+    idKey: 'lead_id',
+    idValue: leadId,
+  });
   db.leads = db.leads.filter((l) => l.lead_id !== leadId);
   persistLocalDb(db);
   return true;
@@ -1234,7 +1531,10 @@ export async function upsertStudentRecord(
   const db = loadLocalDb();
   const now = new Date().toISOString();
   let existing = input.student_id ? db.students.find((s) => s.student_id === input.student_id) : undefined;
-  if (!existing && input.student_id && isAppsScriptConnected()) {
+  if (!existing && input.student_id && isSupabaseConfigured()) {
+    const sbRow = await sbFetchSingleRow('students', input.student_id);
+    if (sbRow) existing = normalizeStudent(sbRow);
+  } else if (!existing && input.student_id && isAppsScriptConnected()) {
     const remoteStudents = await callAppsScriptGet<Array<Record<string, unknown>>>(
       'Students',
       undefined,
@@ -1290,11 +1590,18 @@ export async function upsertStudentRecord(
         updated_at: now,
       };
 
-  await callAppsScriptPost('upsert_student', {
-    ...record,
-    documents_json: JSON.stringify(record.documents),
-    checklist_json: JSON.stringify(record.checklist || []),
-    notes_log_json: JSON.stringify(record.notes_log || []),
+  await persistEntityUpsert({
+    table: 'students',
+    supabaseRow: toSupabaseStudentRow(record),
+    sheetAction: 'upsert_student',
+    sheetTabName: 'Students',
+    recordId: record.student_id,
+    sheetPayload: {
+      ...record,
+      documents_json: JSON.stringify(record.documents),
+      checklist_json: JSON.stringify(record.checklist || []),
+      notes_log_json: JSON.stringify(record.notes_log || []),
+    },
   });
 
   const idx = db.students.findIndex((s) => s.student_id === record.student_id);
@@ -1316,7 +1623,12 @@ export async function upsertStudentRecord(
 
 export async function deleteStudentRecord(studentId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Students', id_key: 'student_id', id_value: studentId });
+  await persistEntityDelete({
+    table: 'students',
+    sheetTabName: 'Students',
+    idKey: 'student_id',
+    idValue: studentId,
+  });
   db.students = db.students.filter((s) => s.student_id !== studentId);
   persistLocalDb(db);
   return true;
@@ -1433,7 +1745,14 @@ export async function upsertPartnerRecord(
     updated_at: now,
   };
 
-  await callAppsScriptPost('upsert_partner', record);
+  await persistEntityUpsert({
+    table: 'partners',
+    supabaseRow: toSupabasePartnerRow(record),
+    sheetAction: 'upsert_partner',
+    sheetTabName: 'Partners',
+    recordId: record.partner_id,
+    sheetPayload: record,
+  });
 
   const idx = db.partners.findIndex((p) => p.partner_id === record.partner_id);
   if (idx >= 0) db.partners[idx] = record;
@@ -1444,7 +1763,12 @@ export async function upsertPartnerRecord(
 
 export async function deletePartnerRecord(partnerId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Partners', id_key: 'partner_id', id_value: partnerId });
+  await persistEntityDelete({
+    table: 'partners',
+    sheetTabName: 'Partners',
+    idKey: 'partner_id',
+    idValue: partnerId,
+  });
   db.partners = db.partners.filter((p) => p.partner_id !== partnerId);
   persistLocalDb(db);
   return true;
@@ -1500,7 +1824,14 @@ export async function upsertPartnerLedgerRecord(input: {
     created_at: now,
   };
 
-  await callAppsScriptPost('upsert_partner_ledger', record);
+  await persistEntityUpsert({
+    table: 'partner_ledger',
+    supabaseRow: toSupabasePartnerLedgerRow(record),
+    sheetAction: 'upsert_partner_ledger',
+    sheetTabName: 'PartnerLedger',
+    recordId: record.entry_id,
+    sheetPayload: record,
+  });
 
   const idx = db.partnerLedger.findIndex((e) => e.entry_id === record.entry_id);
   if (idx >= 0) db.partnerLedger[idx] = record;
@@ -1511,10 +1842,11 @@ export async function upsertPartnerLedgerRecord(input: {
 
 export async function deletePartnerLedgerRecord(entryId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', {
-    tab: 'PartnerLedger',
-    id_key: 'entry_id',
-    id_value: entryId,
+  await persistEntityDelete({
+    table: 'partner_ledger',
+    sheetTabName: 'PartnerLedger',
+    idKey: 'entry_id',
+    idValue: entryId,
   });
   db.partnerLedger = db.partnerLedger.filter((e) => e.entry_id !== entryId);
   persistLocalDb(db);
@@ -1564,7 +1896,14 @@ export async function createPaymentRecord(input: {
     created_at: now,
   };
 
-  await callAppsScriptPost('create_payment', record);
+  await persistEntityUpsert({
+    table: 'payments',
+    supabaseRow: toSupabasePaymentRow(record),
+    sheetAction: 'create_payment',
+    sheetTabName: 'Payments',
+    recordId: record.receipt_no,
+    sheetPayload: record,
+  });
   db.payments.unshift(record);
   persistLocalDb(db);
   return record;
@@ -1572,10 +1911,11 @@ export async function createPaymentRecord(input: {
 
 export async function deletePaymentRecord(receiptNo: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', {
-    tab: 'Payments',
-    id_key: 'receipt_no',
-    id_value: receiptNo,
+  await persistEntityDelete({
+    table: 'payments',
+    sheetTabName: 'Payments',
+    idKey: 'receipt_no',
+    idValue: receiptNo,
   });
   db.payments = db.payments.filter((p) => p.receipt_no !== receiptNo);
   persistLocalDb(db);
@@ -1641,7 +1981,21 @@ export async function saveSiteSettings(partial: Partial<SiteSettings>): Promise<
 
   assertPersistentBackendForWrite();
   if (rows.length > 0) {
-    await callAppsScriptPost('save_settings', rows);
+    if (isSupabaseConfigured()) {
+      const nowIso = new Date().toISOString();
+      await sbBulkUpsertRows(
+        'settings',
+        rows.map((r) => ({ ...r, updated_at: nowIso }))
+      );
+      dispatchSheetBackupNonBlocking({
+        action: 'save_settings',
+        tabName: 'Settings',
+        recordId: 'site_settings',
+        payload: rows,
+      });
+    } else {
+      await callAppsScriptPost('save_settings', rows);
+    }
   }
   db.settings = nextSettings;
   persistLocalDb(db);
@@ -1677,11 +2031,18 @@ export async function upsertCountryProgram(country: CountryProgram): Promise<Cou
     updated_at: new Date().toISOString(),
   };
 
-  await callAppsScriptPost('upsert_country', {
-    ...normalized,
-    requirements_json: JSON.stringify(normalized.requirements),
-    faqs_json: JSON.stringify(normalized.faqs),
-    visa_programs_json: JSON.stringify(normalized.visa_programs || []),
+  await persistEntityUpsert({
+    table: 'countries',
+    supabaseRow: toSupabaseCountryRow(normalized),
+    sheetAction: 'upsert_country',
+    sheetTabName: 'Countries',
+    recordId: normalized.slug,
+    sheetPayload: {
+      ...normalized,
+      requirements_json: JSON.stringify(normalized.requirements),
+      faqs_json: JSON.stringify(normalized.faqs),
+      visa_programs_json: JSON.stringify(normalized.visa_programs || []),
+    },
   });
   const idx = db.countries.findIndex((c) => c.slug === normalized.slug);
   if (idx >= 0) db.countries[idx] = normalized;
@@ -1700,6 +2061,106 @@ export async function uploadMediaAsset(input: {
 }): Promise<{ fileId: string; fileName: string; url: string; directImageUrl?: string }> {
   assertPersistentBackendForWrite();
 
+  // Dual Media Storage: Public website images upload to Supabase CDN immediately,
+  // and mirror in the background to the matching Google Drive folder (with retry queue on failure).
+  if (isSupabaseConfigured()) {
+    const uploaded = await uploadPublicMediaToSupabase({
+      bucket: input.bucket,
+      subfolder: input.subfolder,
+      fileName: input.fileName,
+      mimeType: input.mimeType,
+      base64Content: input.base64Content,
+    });
+
+    const assetId = uploaded.path;
+    const willMirrorToDrive = isAppsScriptConnected();
+
+    await sbUpsertMediaAsset({
+      id: assetId,
+      bucket: input.bucket,
+      subfolder: input.subfolder || '',
+      file_name: input.fileName,
+      mime_type: input.mimeType,
+      supabase_path: uploaded.path,
+      supabase_public_url: uploaded.publicUrl,
+      drive_file_id: '',
+      drive_backup_url: '',
+      sync_status: willMirrorToDrive ? 'pending' : 'synced',
+    });
+
+    if (willMirrorToDrive) {
+      runInBackground(async () => {
+        try {
+          const driveRes = await callAppsScriptPost<{
+            fileId?: string;
+            url?: string;
+            directImageUrl?: string;
+          }>('backup_media_from_supabase', {
+            bucket: input.bucket,
+            subfolder: input.subfolder || '',
+            fileName: input.fileName,
+            mimeType: input.mimeType,
+            base64Content: input.base64Content,
+            sourceUrl: uploaded.publicUrl,
+            publicAccess: true,
+          });
+          await sbUpsertMediaAsset({
+            id: assetId,
+            bucket: input.bucket,
+            subfolder: input.subfolder || '',
+            file_name: input.fileName,
+            mime_type: input.mimeType,
+            supabase_path: uploaded.path,
+            supabase_public_url: uploaded.publicUrl,
+            drive_file_id: driveRes?.fileId || '',
+            drive_backup_url: driveRes?.url || driveRes?.directImageUrl || '',
+            sync_status: 'synced',
+          });
+        } catch (err) {
+          const errorMessage = err instanceof Error ? err.message : String(err);
+          console.warn('[DualMedia] Google Drive mirror queued for retry:', errorMessage);
+          await sbUpsertMediaAsset({
+            id: assetId,
+            bucket: input.bucket,
+            subfolder: input.subfolder || '',
+            file_name: input.fileName,
+            mime_type: input.mimeType,
+            supabase_path: uploaded.path,
+            supabase_public_url: uploaded.publicUrl,
+            drive_file_id: '',
+            drive_backup_url: '',
+            sync_status: 'failed',
+          });
+          // Store lightweight public CDN sourceUrl in sync_queue (never raw base64)
+          await sbEnqueueSyncFailure({
+            targetType: 'drive_media',
+            action: 'backup_media_from_supabase',
+            tabName: `Drive:${input.bucket}`,
+            recordId: assetId,
+            payload: {
+              bucket: input.bucket,
+              subfolder: input.subfolder || '',
+              fileName: input.fileName,
+              mimeType: input.mimeType,
+              sourceUrl: uploaded.publicUrl,
+              publicAccess: true,
+              mediaAssetId: assetId,
+            },
+            errorMessage,
+          });
+        }
+      });
+    }
+
+    const isImg = input.mimeType.startsWith('image/');
+    return {
+      fileId: uploaded.path,
+      fileName: input.fileName,
+      url: uploaded.publicUrl,
+      directImageUrl: isImg ? uploaded.publicUrl : undefined,
+    };
+  }
+
   if (isAppsScriptConnected()) {
     const uploaded = await callAppsScriptPost<{
       fileId: string;
@@ -1716,7 +2177,7 @@ export async function uploadMediaAsset(input: {
       publicAccess: true,
     });
     if (!uploaded?.url && !uploaded?.directImageUrl && !uploaded?.fileId) {
-      throw new Error('Drive upload did not return a file link. Ensure Code.gs v2.4 is deployed.');
+      throw new Error('Drive upload did not return a file link. Ensure Code.gs v3.0 is deployed.');
     }
     const isImg = input.mimeType.startsWith('image/');
     const fileId =
@@ -1736,7 +2197,7 @@ export async function uploadMediaAsset(input: {
     };
   }
 
-  // Local dev fallback when Google Sheets/Drive is not connected
+  // Local dev fallback when neither Supabase nor Google Sheets/Drive is connected
   const dataUrl = `data:${input.mimeType};base64,${input.base64Content}`;
   return {
     fileId: `local-${Date.now()}`,
@@ -1748,7 +2209,12 @@ export async function uploadMediaAsset(input: {
 
 export async function deleteCountryProgram(slug: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Countries', id_key: 'slug', id_value: slug });
+  await persistEntityDelete({
+    table: 'countries',
+    sheetTabName: 'Countries',
+    idKey: 'slug',
+    idValue: slug,
+  });
   db.countries = db.countries.filter((c) => c.slug !== slug);
   persistLocalDb(db);
   invalidatePublicBundleCache();
@@ -1765,7 +2231,14 @@ export async function upsertNoticeItem(
     notice_id: notice.notice_id || `NTC-${new Date().getFullYear()}-${Math.floor(10 + Math.random() * 90)}`,
     publish_date: notice.publish_date || new Date().toISOString().slice(0, 10),
   };
-  await callAppsScriptPost('upsert_notice', entry);
+  await persistEntityUpsert({
+    table: 'notices',
+    supabaseRow: toSupabaseNoticeRow(entry),
+    sheetAction: 'upsert_notice',
+    sheetTabName: 'Notices',
+    recordId: entry.notice_id,
+    sheetPayload: entry,
+  });
   const idx = db.notices.findIndex((n) => n.notice_id === entry.notice_id);
   if (idx >= 0) db.notices[idx] = entry;
   else db.notices.unshift(entry);
@@ -1786,7 +2259,12 @@ export async function upsertNoticeItem(
 
 export async function deleteNoticeItem(noticeId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Notices', id_key: 'notice_id', id_value: noticeId });
+  await persistEntityDelete({
+    table: 'notices',
+    sheetTabName: 'Notices',
+    idKey: 'notice_id',
+    idValue: noticeId,
+  });
   db.notices = db.notices.filter((n) => n.notice_id !== noticeId);
   persistLocalDb(db);
   invalidatePublicBundleCache();
@@ -1803,7 +2281,14 @@ export async function upsertBlogPost(
     slug: post.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
     published_at: post.published_at || new Date().toISOString().slice(0, 10),
   };
-  await callAppsScriptPost('upsert_blog', entry);
+  await persistEntityUpsert({
+    table: 'blogs',
+    supabaseRow: toSupabaseBlogRow(entry),
+    sheetAction: 'upsert_blog',
+    sheetTabName: 'Blogs',
+    recordId: entry.slug,
+    sheetPayload: entry,
+  });
   const idx = db.blogs.findIndex((b) => b.slug === entry.slug);
   if (idx >= 0) db.blogs[idx] = entry;
   else db.blogs.unshift(entry);
@@ -1824,7 +2309,12 @@ export async function upsertBlogPost(
 
 export async function deleteBlogPost(slug: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Blogs', id_key: 'slug', id_value: slug });
+  await persistEntityDelete({
+    table: 'blogs',
+    sheetTabName: 'Blogs',
+    idKey: 'slug',
+    idValue: slug,
+  });
   db.blogs = db.blogs.filter((b) => b.slug !== slug);
   persistLocalDb(db);
   invalidatePublicBundleCache();
@@ -1838,7 +2328,14 @@ export async function upsertSuccessStory(story: SuccessStory): Promise<SuccessSt
     id: story.id || `SS-${Date.now().toString().slice(-5)}`,
     status: story.status || 'Published',
   };
-  await callAppsScriptPost('upsert_story', entry);
+  await persistEntityUpsert({
+    table: 'success_stories',
+    supabaseRow: toSupabaseStoryRow(entry),
+    sheetAction: 'upsert_story',
+    sheetTabName: 'SuccessStories',
+    recordId: entry.id,
+    sheetPayload: entry,
+  });
   const idx = db.successStories.findIndex((s) => s.id === entry.id);
   if (idx >= 0) db.successStories[idx] = entry;
   else db.successStories.unshift(entry);
@@ -1849,7 +2346,12 @@ export async function upsertSuccessStory(story: SuccessStory): Promise<SuccessSt
 
 export async function deleteSuccessStory(storyId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'SuccessStories', id_key: 'id', id_value: storyId });
+  await persistEntityDelete({
+    table: 'success_stories',
+    sheetTabName: 'SuccessStories',
+    idKey: 'id',
+    idValue: storyId,
+  });
   db.successStories = db.successStories.filter((s) => s.id !== storyId);
   persistLocalDb(db);
   invalidatePublicBundleCache();
@@ -1867,10 +2369,17 @@ export async function upsertEmployeeRecord(emp: Employee): Promise<Employee> {
     permissions: resolvePermissionsForEmployee({ role: normalizedRole, permissions: emp.permissions }),
     joined_at: emp.joined_at || new Date().toISOString().slice(0, 10),
   };
-  await callAppsScriptPost('upsert_employee', {
-    ...entry,
-    assigned_tasks_json: JSON.stringify(entry.assigned_tasks),
-    permissions_json: JSON.stringify(entry.permissions || []),
+  await persistEntityUpsert({
+    table: 'employees',
+    supabaseRow: toSupabaseEmployeeRow(entry),
+    sheetAction: 'upsert_employee',
+    sheetTabName: 'Employees',
+    recordId: entry.employee_id,
+    sheetPayload: {
+      ...entry,
+      assigned_tasks_json: JSON.stringify(entry.assigned_tasks),
+      permissions_json: JSON.stringify(entry.permissions || []),
+    },
   });
   const idx = db.employees.findIndex((e) => e.employee_id === entry.employee_id);
   if (idx >= 0) db.employees[idx] = entry;
@@ -1882,10 +2391,11 @@ export async function upsertEmployeeRecord(emp: Employee): Promise<Employee> {
 
 export async function deleteEmployeeRecord(employeeId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', {
-    tab: 'Employees',
-    id_key: 'employee_id',
-    id_value: employeeId,
+  await persistEntityDelete({
+    table: 'employees',
+    sheetTabName: 'Employees',
+    idKey: 'employee_id',
+    idValue: employeeId,
   });
   db.employees = db.employees.filter((e) => e.employee_id !== employeeId);
   persistLocalDb(db);
@@ -1906,28 +2416,39 @@ export async function recordAttendanceLog(input: {
   const timeStr = now.toTimeString().slice(0, 5);
   const logId = `ATT-${today.replace(/-/g, '')}-${input.employee_id}`;
   const existingIdx = db.attendance.findIndex((a) => a.log_id === logId);
+  let existingAtt: AttendanceLog | undefined = existingIdx >= 0 ? db.attendance[existingIdx] : undefined;
+  if (!existingAtt && isSupabaseConfigured()) {
+    const sbRow = await sbFetchSingleRow('attendance', logId);
+    if (sbRow) existingAtt = sbRow as unknown as AttendanceLog;
+  }
 
-  const entry: AttendanceLog =
-    existingIdx >= 0
-      ? {
-          ...db.attendance[existingIdx],
-          check_out_time: timeStr,
-          status: input.status,
-          note: input.note ?? db.attendance[existingIdx].note,
-        }
-      : {
-          log_id: logId,
-          date: today,
-          employee_id: input.employee_id,
-          employee_name: input.employee_name,
-          email: input.email,
-          check_in_time: timeStr,
-          check_out_time: '',
-          status: input.status,
-          note: input.note || 'Logged via Admin Portal',
-        };
+  const entry: AttendanceLog = existingAtt
+    ? {
+        ...existingAtt,
+        check_out_time: timeStr,
+        status: input.status,
+        note: input.note ?? existingAtt.note,
+      }
+    : {
+        log_id: logId,
+        date: today,
+        employee_id: input.employee_id,
+        employee_name: input.employee_name,
+        email: input.email,
+        check_in_time: timeStr,
+        check_out_time: '',
+        status: input.status,
+        note: input.note || 'Logged via Admin Portal',
+      };
 
-  await callAppsScriptPost('log_attendance', entry);
+  await persistEntityUpsert({
+    table: 'attendance',
+    supabaseRow: toSupabaseAttendanceRow(entry),
+    sheetAction: 'log_attendance',
+    sheetTabName: 'Attendance',
+    recordId: entry.log_id,
+    sheetPayload: entry,
+  });
   if (existingIdx >= 0) db.attendance[existingIdx] = entry;
   else db.attendance.unshift(entry);
   persistLocalDb(db);
@@ -1972,7 +2493,14 @@ export async function upsertMarketingPost(post: MarketingPost): Promise<Marketin
     ...post,
     post_id: post.post_id || `MKT-${new Date().getFullYear()}-${Math.floor(10 + Math.random() * 90)}`,
   };
-  await callAppsScriptPost('upsert_marketing', entry);
+  await persistEntityUpsert({
+    table: 'marketing',
+    supabaseRow: toSupabaseMarketingRow(entry),
+    sheetAction: 'upsert_marketing',
+    sheetTabName: 'Marketing',
+    recordId: entry.post_id,
+    sheetPayload: entry,
+  });
   const idx = db.marketing.findIndex((m) => m.post_id === entry.post_id);
   if (idx >= 0) db.marketing[idx] = entry;
   else db.marketing.unshift(entry);
@@ -1982,7 +2510,12 @@ export async function upsertMarketingPost(post: MarketingPost): Promise<Marketin
 
 export async function deleteMarketingPost(postId: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'Marketing', id_key: 'post_id', id_value: postId });
+  await persistEntityDelete({
+    table: 'marketing',
+    sheetTabName: 'Marketing',
+    idKey: 'post_id',
+    idValue: postId,
+  });
   db.marketing = db.marketing.filter((m) => m.post_id !== postId);
   persistLocalDb(db);
   return true;
@@ -2008,7 +2541,19 @@ export async function savePushSubscriber(input: {
     created_at: existing?.created_at || new Date().toISOString(),
   };
 
-  if (isAppsScriptConnected()) {
+  if (isSupabaseConfigured()) {
+    try {
+      await sbUpsertRow('push_subscribers', toSupabasePushSubscriberRow(record));
+    } catch {
+      // Non-blocking push subscription write
+    }
+    dispatchSheetBackupNonBlocking({
+      action: 'upsert_push_subscriber',
+      tabName: 'PushSubscribers',
+      recordId: record.endpoint,
+      payload: record,
+    });
+  } else if (isAppsScriptConnected()) {
     try {
       await callAppsScriptPost('upsert_push_subscriber', record);
     } catch {
@@ -2035,7 +2580,12 @@ export async function triggerPushBroadcast(payload: {
 
   const db = loadLocalDb();
   let subscribers = db.pushSubscribers;
-  if (isAppsScriptConnected()) {
+  if (isSupabaseConfigured()) {
+    const sbSubs = await sbFetchPushSubscribersRaw();
+    if (Array.isArray(sbSubs)) {
+      subscribers = sbSubs as unknown as PushSubscriptionRecord[];
+    }
+  } else if (isAppsScriptConnected()) {
     const remoteSubs = await callAppsScriptGet<Array<Record<string, unknown>>>(
       'PushSubscribers',
       undefined,
@@ -2071,7 +2621,15 @@ export async function clearDemoData(options?: {
 }): Promise<{ cleared: string[] }> {
   const db = loadLocalDb();
   const includeCountries = Boolean(options?.includeCountries);
-  if (isAppsScriptConnected()) {
+  if (isSupabaseConfigured()) {
+    await sbClearDemoTables(includeCountries);
+    dispatchSheetBackupNonBlocking({
+      action: 'clear_demo_data',
+      tabName: 'AllDemoTabs',
+      recordId: 'clear_demo',
+      payload: { includeCountries },
+    });
+  } else if (isAppsScriptConnected()) {
     await callAppsScriptPost('clear_demo_data', { includeCountries });
   }
   db.leads = [];
@@ -2120,6 +2678,21 @@ export async function getAllEmployeesForAuth(): Promise<Employee[]> {
     return employeesInFlight;
   }
   const db = loadLocalDb();
+  if (isSupabaseConfigured()) {
+    employeesInFlight = sbFetchEmployeesRaw()
+      .then((sbEmps) => {
+        if (Array.isArray(sbEmps)) {
+          const normalized = sbEmps.map(normalizeEmployee);
+          employeesCache = { rows: normalized, expiresAt: Date.now() + 30_000 };
+          return normalized;
+        }
+        return db.employees;
+      })
+      .finally(() => {
+        employeesInFlight = null;
+      });
+    return employeesInFlight;
+  }
   if (isAppsScriptConnected()) {
     employeesInFlight = callAppsScriptGet<Array<Record<string, unknown>>>(
       'Employees',
@@ -2153,6 +2726,25 @@ export async function getAiTeamWorkspaceData(): Promise<{
   connected: boolean;
 }> {
   const db = loadLocalDb();
+  if (isSupabaseConfigured()) {
+    const sbRaw = await sbFetchAiTeamWorkspaceRaw();
+    if (sbRaw) {
+      const aiTasks = mergeRemoteCollection(sbRaw.aiTasks, [], normalizeAiTask).sort((a, b) =>
+        b.created_at.localeCompare(a.created_at)
+      );
+      const callingQueue = mergeRemoteCollection(
+        sbRaw.callingQueue,
+        [],
+        normalizeCallingQueueItem
+      ).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const aiKnowledgeBase = mergeRemoteCollection(
+        sbRaw.aiKnowledgeBase,
+        [],
+        normalizeAiKnowledgeEntry
+      ).sort((a, b) => b.last_verified_at.localeCompare(a.last_verified_at));
+      return { aiTasks, callingQueue, aiKnowledgeBase, connected: true };
+    }
+  }
   if (isAppsScriptConnected()) {
     const [remoteTasks, remoteQueue, remoteKb] = await Promise.all([
       callAppsScriptGet<Array<Record<string, unknown>>>('AiTasks', undefined, { noStore: true }),
@@ -2214,7 +2806,14 @@ export async function upsertAiTaskRecord(
     tokens_or_cost_note: input.tokens_or_cost_note ?? existing?.tokens_or_cost_note ?? '',
   };
 
-  await callAppsScriptPost('upsert_ai_task', record);
+  await persistEntityUpsert({
+    table: 'ai_tasks',
+    supabaseRow: toSupabaseAiTaskRow(record),
+    sheetAction: 'upsert_ai_task',
+    sheetTabName: 'AiTasks',
+    recordId: record.id,
+    sheetPayload: record,
+  });
 
   const idx = db.aiTasks.findIndex((t) => t.id === record.id);
   if (idx >= 0) db.aiTasks[idx] = record;
@@ -2247,7 +2846,12 @@ export async function deleteAiTaskRecord(taskId: string): Promise<boolean> {
   const cleanTaskId = String(taskId || '').trim();
   if (!cleanTaskId) return false;
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'AiTasks', id_key: 'id', id_value: cleanTaskId });
+  await persistEntityDelete({
+    table: 'ai_tasks',
+    sheetTabName: 'AiTasks',
+    idKey: 'id',
+    idValue: cleanTaskId,
+  });
   db.aiTasks = db.aiTasks.filter((t) => t.id.trim() !== cleanTaskId);
   persistLocalDb(db);
   return true;
@@ -2279,7 +2883,14 @@ export async function upsertCallingQueueRecord(
     updated_at: now,
   };
 
-  await callAppsScriptPost('upsert_calling_queue', record);
+  await persistEntityUpsert({
+    table: 'calling_queue',
+    supabaseRow: toSupabaseCallingQueueRow(record),
+    sheetAction: 'upsert_calling_queue',
+    sheetTabName: 'CallingQueue',
+    recordId: record.id,
+    sheetPayload: record,
+  });
 
   const idx = db.callingQueue.findIndex((c) => c.id === record.id);
   if (idx >= 0) db.callingQueue[idx] = record;
@@ -2290,7 +2901,12 @@ export async function upsertCallingQueueRecord(
 
 export async function deleteCallingQueueRecord(id: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'CallingQueue', id_key: 'id', id_value: id });
+  await persistEntityDelete({
+    table: 'calling_queue',
+    sheetTabName: 'CallingQueue',
+    idKey: 'id',
+    idValue: id,
+  });
   db.callingQueue = db.callingQueue.filter((c) => c.id !== id);
   persistLocalDb(db);
   return true;
@@ -2317,7 +2933,14 @@ export async function upsertAiKnowledgeRecord(
     is_active: input.is_active ?? existing?.is_active ?? true,
   };
 
-  await callAppsScriptPost('upsert_ai_knowledge', record);
+  await persistEntityUpsert({
+    table: 'ai_knowledge_base',
+    supabaseRow: toSupabaseAiKnowledgeRow(record),
+    sheetAction: 'upsert_ai_knowledge',
+    sheetTabName: 'AiKnowledgeBase',
+    recordId: record.id,
+    sheetPayload: record,
+  });
 
   const idx = db.aiKnowledgeBase.findIndex((k) => k.id === record.id);
   if (idx >= 0) db.aiKnowledgeBase[idx] = record;
@@ -2328,8 +2951,268 @@ export async function upsertAiKnowledgeRecord(
 
 export async function deleteAiKnowledgeRecord(id: string): Promise<boolean> {
   const db = loadLocalDb();
-  await callAppsScriptPost('delete_row', { tab: 'AiKnowledgeBase', id_key: 'id', id_value: id });
+  await persistEntityDelete({
+    table: 'ai_knowledge_base',
+    sheetTabName: 'AiKnowledgeBase',
+    idKey: 'id',
+    idValue: id,
+  });
   db.aiKnowledgeBase = db.aiKnowledgeBase.filter((k) => k.id !== id);
   persistLocalDb(db);
   return true;
+}
+
+// ============================================================================
+// HYBRID SUPABASE PRIMARY + GOOGLE SHEET/DRIVE MIGRATION & RETRY ORCHESTRATION
+// ============================================================================
+
+export interface HybridBackendStatus {
+  mode: 'supabase_hybrid' | 'supabase_only' | 'apps_script' | 'local';
+  supabaseConfigured: boolean;
+  appsScriptConnected: boolean;
+  tableCounts: Record<string, number>;
+  syncQueue: {
+    configured: boolean;
+    pendingCount: number;
+    failedCount: number;
+    syncedCount: number;
+    recentFailed: SyncQueueRow[];
+  };
+  checkedAt: string;
+}
+
+export async function getHybridBackendStatus(): Promise<HybridBackendStatus> {
+  const supabaseConfigured = isSupabaseConfigured();
+  const appsScriptConnected = isAppsScriptConnected();
+  const mode: HybridBackendStatus['mode'] = supabaseConfigured
+    ? appsScriptConnected
+      ? 'supabase_hybrid'
+      : 'supabase_only'
+    : appsScriptConnected
+    ? 'apps_script'
+    : 'local';
+
+  const [tableCounts, syncQueue] = supabaseConfigured
+    ? await Promise.all([sbGetCoreTableCounts(), sbGetSyncQueueSummary()])
+    : [
+        {},
+        {
+          configured: false,
+          pendingCount: 0,
+          failedCount: 0,
+          syncedCount: 0,
+          recentFailed: [] as SyncQueueRow[],
+        },
+      ];
+
+  return {
+    mode,
+    supabaseConfigured,
+    appsScriptConnected,
+    tableCounts,
+    syncQueue,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 1-Click Migration: reads all 18 tabs from Google Sheets via Apps Script
+ * (`export_all_tabs`, falling back to `admin_bundle` for older Code.gs)
+ * and bulk upserts every normalized row into Supabase PostgreSQL safely.
+ */
+export async function migrateGoogleSheetsToSupabase(): Promise<{
+  migratedAt: string;
+  scriptVersion: string;
+  totalRows: number;
+  perTable: Record<string, number>;
+}> {
+  if (!isSupabaseConfigured()) {
+    throw new Error(
+      'Supabase environment variables (NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) are not configured on this server.'
+    );
+  }
+  if (!isAppsScriptConnected()) {
+    throw new Error(
+      'Google Apps Script connection (APPS_SCRIPT_URL and APPS_SCRIPT_SECRET) is required to import data from Google Sheets.'
+    );
+  }
+
+  // Prefer v3.0 export_all_tabs, automatically falling back to admin_bundle for backward compatibility
+  let remote = await callAppsScriptGet<Record<string, unknown>>('export_all_tabs', undefined, {
+    noStore: true,
+  });
+  if (!remote || !Array.isArray(remote.settings)) {
+    remote = await callAppsScriptGet<Record<string, unknown>>('admin_bundle', undefined, {
+      noStore: true,
+    });
+  }
+  if (!remote) {
+    throw new Error('Could not read data from Google Sheets. Verify Apps Script deployment and secret.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const rawArr = (key: string): Array<Record<string, unknown>> =>
+    Array.isArray(remote?.[key]) ? (remote[key] as Array<Record<string, unknown>>) : [];
+
+  const settingsRows = rawArr('settings')
+    .filter((r) => String(r.key || '').trim())
+    .map((r) => ({
+      key: String(r.key || '').trim(),
+      value: r.value !== undefined && r.value !== null ? String(r.value) : '',
+      value_bn:
+        r.value_bn !== undefined && r.value_bn !== null
+          ? String(r.value_bn)
+          : r.value !== undefined && r.value !== null
+          ? String(r.value)
+          : '',
+      category: String(r.category || 'general'),
+      updated_at: nowIso,
+    }));
+
+  const countriesRows = rawArr('countries').map(normalizeCountry).map(toSupabaseCountryRow);
+  const leadsRows = rawArr('leads').map(normalizeLead).map(toSupabaseLeadRow);
+  const studentsRows = rawArr('students').map(normalizeStudent).map(toSupabaseStudentRow);
+  const partnersRows = rawArr('partners').map((p) =>
+    toSupabasePartnerRow(p as unknown as Partner)
+  );
+  const partnerLedgerRows = rawArr('partnerLedger').map((e) =>
+    toSupabasePartnerLedgerRow(e as unknown as PartnerLedgerEntry)
+  );
+  const paymentsRows = rawArr('payments').map((p) =>
+    toSupabasePaymentRow(p as unknown as PaymentRecord)
+  );
+  const noticesRows = rawArr('notices').map(normalizeNotice).map(toSupabaseNoticeRow);
+  const blogsRows = rawArr('blogs').map(normalizeBlog).map(toSupabaseBlogRow);
+  const storiesRows = rawArr('successStories')
+    .map(normalizeSuccessStory)
+    .map(toSupabaseStoryRow);
+  const employeesRows = rawArr('employees').map(normalizeEmployee).map(toSupabaseEmployeeRow);
+  const attendanceRows = rawArr('attendance').map((a) =>
+    toSupabaseAttendanceRow(a as unknown as AttendanceLog)
+  );
+  const marketingRows = rawArr('marketing').map((m) =>
+    toSupabaseMarketingRow(m as unknown as MarketingPost)
+  );
+  const pushRows = rawArr('pushSubscribers').map((p) =>
+    toSupabasePushSubscriberRow(p as unknown as PushSubscriptionRecord)
+  );
+  const auditRows = rawArr('auditLogs').map((a) =>
+    toSupabaseAuditLogRow(a as unknown as AuditLogEntry)
+  );
+  const aiTasksRows = rawArr('aiTasks').map(normalizeAiTask).map(toSupabaseAiTaskRow);
+  const callingRows = rawArr('callingQueue')
+    .map(normalizeCallingQueueItem)
+    .map(toSupabaseCallingQueueRow);
+  const kbRows = rawArr('aiKnowledgeBase')
+    .map(normalizeAiKnowledgeEntry)
+    .map(toSupabaseAiKnowledgeRow);
+
+  const migrationPlan: Array<[SupabaseCoreTable, Array<Record<string, unknown>>]> = [
+    ['settings', settingsRows],
+    ['countries', countriesRows],
+    ['leads', leadsRows],
+    ['students', studentsRows],
+    ['partners', partnersRows],
+    ['partner_ledger', partnerLedgerRows],
+    ['payments', paymentsRows],
+    ['notices', noticesRows],
+    ['blogs', blogsRows],
+    ['success_stories', storiesRows],
+    ['employees', employeesRows],
+    ['attendance', attendanceRows],
+    ['marketing', marketingRows],
+    ['push_subscribers', pushRows],
+    ['audit_logs', auditRows],
+    ['ai_tasks', aiTasksRows],
+    ['calling_queue', callingRows],
+    ['ai_knowledge_base', kbRows],
+  ];
+
+  const perTable: Record<string, number> = {};
+  let totalRows = 0;
+
+  for (const [table, rows] of migrationPlan) {
+    const count = await sbBulkUpsertRows(table, rows);
+    perTable[table] = count;
+    totalRows += count;
+  }
+
+  invalidatePublicBundleCache();
+  employeesCache = null;
+
+  return {
+    migratedAt: nowIso,
+    scriptVersion: String(remote.scriptVersion || '2.4+'),
+    totalRows,
+    perTable,
+  };
+}
+
+/**
+ * Replays pending/failed Google Sheet & Google Drive media backup jobs stored in `sync_queue`.
+ */
+export async function retryPendingBackupSyncQueue(): Promise<{
+  processed: number;
+  synced: number;
+  failed: number;
+  remaining: number;
+}> {
+  if (!isSupabaseConfigured()) {
+    throw new Error('Supabase is not configured on this server.');
+  }
+  if (!isAppsScriptConnected()) {
+    throw new Error('Google Apps Script backup connection is not configured.');
+  }
+
+  const rows = await sbListRetryableSyncRows(40);
+  let synced = 0;
+  let failed = 0;
+
+  for (const row of rows) {
+    try {
+      if (row.target_type === 'drive_media') {
+        const driveRes = await callAppsScriptPost<{
+          fileId?: string;
+          url?: string;
+          directImageUrl?: string;
+        }>('backup_media_from_supabase', row.payload);
+        const mediaAssetId = String(row.payload.mediaAssetId || row.record_id || '');
+        if (mediaAssetId) {
+          await sbUpsertMediaAsset({
+            id: mediaAssetId,
+            bucket: String(row.payload.bucket || 'marketing'),
+            subfolder: String(row.payload.subfolder || ''),
+            file_name: String(row.payload.fileName || 'asset'),
+            mime_type: String(row.payload.mimeType || 'image/jpeg'),
+            supabase_path: mediaAssetId,
+            supabase_public_url: String(row.payload.sourceUrl || ''),
+            drive_file_id: driveRes?.fileId || '',
+            drive_backup_url: driveRes?.url || driveRes?.directImageUrl || '',
+            sync_status: 'synced',
+          });
+        }
+      } else {
+        const replayPayload =
+          row.action === 'save_settings' && Array.isArray(row.payload.items)
+            ? row.payload.items
+            : row.payload;
+        await callAppsScriptPost(row.action, replayPayload);
+      }
+
+      await sbUpdateSyncQueueRow(row.id, 'synced', (row.retry_count || 0) + 1, '');
+      synced += 1;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await sbUpdateSyncQueueRow(row.id, 'failed', (row.retry_count || 0) + 1, msg);
+      failed += 1;
+    }
+  }
+
+  const summary = await sbGetSyncQueueSummary();
+  return {
+    processed: rows.length,
+    synced,
+    failed,
+    remaining: summary.pendingCount + summary.failedCount,
+  };
 }

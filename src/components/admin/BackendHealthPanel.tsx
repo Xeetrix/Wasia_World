@@ -147,8 +147,11 @@ export default function BackendHealthPanel({
   const schemaAudit = diag?.details?.schemaAudit || [];
   const storageAudit = diag?.details?.storageAudit;
   const scriptVersion = diag?.details?.scriptVersion || '';
+  const parsedScriptVersion = Number.parseFloat(scriptVersion);
   const isOutdatedScript = Boolean(
-    diag?.status === 'connected' && scriptVersion && !scriptVersion.startsWith('2.4')
+    diag?.status === 'connected' &&
+      scriptVersion &&
+      (!Number.isFinite(parsedScriptVersion) || parsedScriptVersion < 2.4)
   );
 
   const missingTabsCount = schemaAudit.filter((t) => !t.exists).length;

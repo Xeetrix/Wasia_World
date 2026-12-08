@@ -1,26 +1,23 @@
 /**
  * ============================================================================
- * Wasia World Master Backend — Google Apps Script (v2.5 — 18 Tabs + AI Team HQ)
+ * Wasia World Master Backend — Google Apps Script (v3.0 — Supabase Hybrid Backup + 18 Tabs + 9 Drive Folders)
  * ============================================================================
- * নতুন Google অ্যাকাউন্টে সম্পূর্ণ ফ্রেশ সেটআপ (১ ক্লিকেই সব রেডি!):
- * ধাপ ১: নতুন Google অ্যাকাউন্টে একটি নতুন Google Sheet তৈরি করুন -> নাম দিন: WasiaWorld_MasterDB
- * ধাপ ২: Extensions -> Apps Script -> পুরোনো কোড মুছে এই পুরো ফাইলটি পেস্ট করে Save করুন।
- * ধাপ ৩: Project Settings (গিয়ার আইকন) -> Script Properties -> Add script property:
- *        Property: APPS_SCRIPT_SECRET
- *        Value: আপনার পছন্দমতো একটি শক্তিশালী গোপন কী (যেমন: WasiaWorld#2026!Secret99)
- * ধাপ ৪: উপরের ফাংশন ড্রপডাউন থেকে `setupWasiaWorldFreshBackend` সিলেক্ট করে Run করুন।
- *        (প্রথমবার Permission চাইলে Allow দিন — এটি সব ১৮টি ট্যাব ও ৯টি Drive ফোল্ডার তৈরি করবে!)
- * ধাপ ৫: Deploy -> New deployment -> Web app -> Execute as: Me | Who has access: Anyone -> Deploy
- *        পাওয়া /exec URL এবং APPS_SCRIPT_SECRET আপনার Vercel Environment Variables-এ বসিয়ে Redeploy দিন।
+ * নতুন হাইব্রিড আর্কিটেকচার (Supabase Primary + Google Sheet & Drive অটো-ব্যাকআপ):
+ * - প্রাইমারি ডাটাবেস ও পাবলিক CDN হিসেবে Supabase (PostgreSQL + Storage) সুপার ফাস্ট চলে।
+ * - এই Apps Script v3.0 ব্যাকগ্রাউন্ডে সব ১৮টি Google Sheet ট্যাব অটো-ব্যাকআপ রাখে,
+ *   পাবলিক ছবি Google Drive-এ মিরর করে এবং প্রাইভেট ডকুমেন্ট (Students/Employees/Partners/Payments) সুরক্ষিত রাখে।
  *
- * বিদ্যমান শিট আপগ্রেড করার নিয়ম (কোনো ডেটা হারাবে না!):
- * এই কোড পেস্ট করে Save -> `upgradeDatabaseSchema` Run -> Deploy -> Manage deployments -> Edit -> New version -> Deploy।
+ * বিদ্যমান শিট v3.0-এ আপগ্রেড করার নিয়ম (কোনো ডেটা হারাবে না!):
+ * ১. এই পুরো কোডটি পেস্ট করে Save করুন।
+ * ২. `upgradeDatabaseSchema` Run করুন (নতুন কলাম থাকলে সেফলি যোগ হবে)।
+ * ৩. Deploy -> Manage deployments -> Edit (পেন্সিল আইকন) -> Version: New version -> Deploy।
+ *    (এতে আপনার বিদ্যমান /exec URL অপরিবর্তিত থাকবে!)
  */
 
-var SCRIPT_VERSION = '2.5';
+var SCRIPT_VERSION = '3.0';
 var DEFAULT_BRAND_NAME = 'Wasia World';
 var DEFAULT_DRIVE_ROOT_NAME = 'WasiaWorld_Drive';
-var PUBLIC_BUNDLE_CACHE_KEY = 'ww_public_bundle_v25';
+var PUBLIC_BUNDLE_CACHE_KEY = 'ww_public_bundle_v30';
 var PUBLIC_BUNDLE_CACHE_TTL_SEC = 60;
 
 var TAB_SCHEMAS = {
@@ -1009,9 +1006,11 @@ function doGet(e) {
       });
     }
 
-    if (resource === 'admin_bundle') {
+    if (resource === 'admin_bundle' || resource === 'export_all_tabs') {
       return jsonResponse_({
         ok: true,
+        scriptVersion: SCRIPT_VERSION,
+        exportedAt: new Date().toISOString(),
         data: {
           settings: readSheetObjects_('Settings'),
           countries: readSheetObjects_('Countries'),
@@ -1290,7 +1289,7 @@ function doPost(e) {
       return jsonResponse_({ ok: true, cleared: clearTabs });
     }
 
-    if (action === 'upload_file') {
+    if (action === 'upload_file' || action === 'backup_media_from_supabase') {
       var props = PropertiesService.getScriptProperties();
       var cfg = DRIVE_BUCKET_CONFIG[data.bucket] || DRIVE_BUCKET_CONFIG.students;
       var folderId = props.getProperty(cfg.prop);
@@ -1325,9 +1324,28 @@ function doPost(e) {
         }
       }
 
-      var bytes = Utilities.base64Decode(data.base64Content);
       var mimeType = data.mimeType || 'application/octet-stream';
-      var blob = Utilities.newBlob(bytes, mimeType, data.fileName);
+      var blob;
+      if (data.base64Content) {
+        var bytes = Utilities.base64Decode(data.base64Content);
+        blob = Utilities.newBlob(bytes, mimeType, data.fileName);
+      } else if (data.sourceUrl && /^https:\/\//i.test(String(data.sourceUrl))) {
+        var fetched = UrlFetchApp.fetch(String(data.sourceUrl), { muteHttpExceptions: true });
+        if (fetched.getResponseCode() < 200 || fetched.getResponseCode() >= 300) {
+          return jsonResponse_({
+            ok: false,
+            error: 'Failed to mirror media from Supabase URL (HTTP ' + fetched.getResponseCode() + ').',
+          });
+        }
+        blob = fetched.getBlob();
+        blob.setName(data.fileName || 'backup_media');
+        if (mimeType) {
+          blob.setContentType(mimeType);
+        }
+      } else {
+        return jsonResponse_({ ok: false, error: 'base64Content or https sourceUrl is required.' });
+      }
+
       var file = parent.createFile(blob);
       var shouldBePublic = cfg.isPublic || data.publicAccess === true;
       if (shouldBePublic) {
@@ -1347,6 +1365,68 @@ function doPost(e) {
           thumbnailUrl: thumbnailUrl,
           directImageUrl: directImageUrl,
         },
+      });
+    }
+
+    if (action === 'sync_batch_backup') {
+      var items = Array.isArray(data.items) ? data.items : [];
+      var tabActionMap = {
+        upsert_country: { tab: 'Countries', key: 'slug' },
+        upsert_lead: { tab: 'Leads', key: 'lead_id' },
+        create_lead: { tab: 'Leads', key: 'lead_id' },
+        upsert_student: { tab: 'Students', key: 'student_id' },
+        upsert_partner: { tab: 'Partners', key: 'partner_id' },
+        upsert_partner_ledger: { tab: 'PartnerLedger', key: 'entry_id' },
+        upsert_payment: { tab: 'Payments', key: 'receipt_no' },
+        upsert_notice: { tab: 'Notices', key: 'notice_id' },
+        upsert_blog: { tab: 'Blogs', key: 'slug' },
+        upsert_success_story: { tab: 'SuccessStories', key: 'id' },
+        upsert_employee: { tab: 'Employees', key: 'employee_id' },
+        upsert_attendance: { tab: 'Attendance', key: 'log_id' },
+        upsert_marketing: { tab: 'Marketing', key: 'post_id' },
+        upsert_push_subscriber: { tab: 'PushSubscribers', key: 'endpoint' },
+        log_audit: { tab: 'AuditLogs', key: 'audit_id' },
+        upsert_ai_task: { tab: 'AiTasks', key: 'id' },
+        upsert_calling_queue: { tab: 'CallingQueue', key: 'id' },
+        upsert_ai_knowledge: { tab: 'AiKnowledgeBase', key: 'id' },
+      };
+      var syncedCount = 0;
+      var errors = [];
+      items.forEach(function (entry, idx) {
+        try {
+          var itemAction = String(entry.action || '');
+          var itemData = entry.data || {};
+          if (itemAction === 'save_settings') {
+            var pairs = itemData.settings || itemData;
+            Object.keys(pairs).forEach(function (k) {
+              upsertRow_('Settings', 'key', {
+                key: k,
+                value: String(pairs[k] === undefined || pairs[k] === null ? '' : pairs[k]),
+                value_bn: String(pairs[k] === undefined || pairs[k] === null ? '' : pairs[k]),
+                category: 'general',
+                updated_at: now,
+              });
+            });
+            syncedCount++;
+          } else if (itemAction === 'delete_row') {
+            deleteRow_(itemData.tab, itemData.id_key || 'id', itemData.id_value);
+            syncedCount++;
+          } else if (tabActionMap[itemAction]) {
+            var mapping = tabActionMap[itemAction];
+            upsertRow_(mapping.tab, mapping.key, itemData);
+            syncedCount++;
+          } else {
+            errors.push({ index: idx, action: itemAction, error: 'Unsupported batch action' });
+          }
+        } catch (batchErr) {
+          errors.push({ index: idx, action: entry.action, error: String(batchErr) });
+        }
+      });
+      return jsonResponse_({
+        ok: errors.length === 0,
+        syncedCount: syncedCount,
+        failedCount: errors.length,
+        errors: errors,
       });
     }
 

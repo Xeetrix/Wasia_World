@@ -28,6 +28,7 @@ import { ResilientImage } from '../ResilientImage';
 import BackendHealthPanel from './BackendHealthPanel';
 import CountryBuilderModal from './CountryBuilderModal';
 import MediaUploader from './MediaUploader';
+import SupabaseSyncPanel from './SupabaseSyncPanel';
 import type {
   AttendanceLog,
   AuditLogEntry,
@@ -2107,6 +2108,15 @@ export function SettingsTab({
             </button>
           </div>
         </form>
+      )}
+
+      {/* Supabase Primary & Google Sheet/Drive Auto-Backup Sync Controls */}
+      {canEditSettings && (
+        <SupabaseSyncPanel
+          token={token}
+          lang={lang}
+          onRequestConfirm={onRequestConfirm}
+        />
       )}
 
       {/* Live Database, Schema & Google Drive Storage Health Check */}
