@@ -1,4 +1,4 @@
-import { publishOrScheduleMetaPost } from './metaHub';
+import { publishOrScheduleMetaPost, type MetaPlatformPublishOutcome } from './metaHub';
 import { isSafeWebhookUrl, sanitizeExternalUrl } from './security';
 import type { MarketingPost } from './types';
 
@@ -8,6 +8,15 @@ export interface SocialPublishResult {
   externalPostId?: string;
   publishedLink?: string;
   log: string;
+}
+
+export interface DirectMetaPublishRequest {
+  platforms: ('Facebook' | 'Instagram')[];
+  facebookCaption: string;
+  instagramCaption?: string;
+  imageUrl?: string;
+  mode: 'publish_now' | 'schedule';
+  scheduledAt?: string;
 }
 
 export function getSocialIntegrationStatus() {
@@ -20,13 +29,50 @@ export function getSocialIntegrationStatus() {
   };
 }
 
+/**
+ * Unified direct Meta publishing & scheduling entrypoint used by AI Team HQ
+ * (Social Media Studio & Approval Inbox) and Marketing automation.
+ */
+export async function publishOrScheduleSocialChannel(
+  input: DirectMetaPublishRequest
+): Promise<{
+  ok: boolean;
+  results: MetaPlatformPublishOutcome[];
+}> {
+  const safeImageUrl = sanitizeExternalUrl(input.imageUrl || '');
+  const platforms = input.platforms.filter(
+    (p): p is 'Facebook' | 'Instagram' => p === 'Facebook' || p === 'Instagram'
+  );
+  if (platforms.length === 0) {
+    return {
+      ok: false,
+      results: [
+        {
+          platform: 'Facebook',
+          ok: false,
+          message: 'অন্তত একটি প্ল্যাটফর্ম (Facebook বা Instagram) নির্বাচন করুন।',
+        },
+      ],
+    };
+  }
+
+  return publishOrScheduleMetaPost({
+    platforms,
+    facebookCaption: input.facebookCaption,
+    instagramCaption: input.instagramCaption || input.facebookCaption,
+    imageUrl: safeImageUrl || undefined,
+    mode: input.mode,
+    scheduledAt: input.mode === 'schedule' ? input.scheduledAt : undefined,
+  });
+}
+
 export async function publishToSocialChannel(post: MarketingPost): Promise<SocialPublishResult> {
   const caption = [post.title, post.caption_brief].filter(Boolean).join('\n\n');
   const imageUrl = sanitizeExternalUrl(post.asset_drive_url);
 
   // 1 & 2. Direct Facebook / Instagram Publishing via unified auto-resolving Meta Hub engine
   if (post.platform === 'Facebook' || post.platform === 'Instagram') {
-    const { results } = await publishOrScheduleMetaPost({
+    const { results } = await publishOrScheduleSocialChannel({
       platforms: [post.platform],
       facebookCaption: caption,
       instagramCaption: caption,

@@ -1,4 +1,5 @@
 {
+  "/api/media/drive/route": "app/api/media/drive/route.js",
   "/admin/page": "app/admin/page.js",
   "/(public)/page": "app/(public)/page.js"
 }

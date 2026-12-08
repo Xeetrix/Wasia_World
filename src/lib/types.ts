@@ -141,6 +141,7 @@ export interface SiteSettings {
   footer_disclaimer: string;
   footer_disclaimer_bn: string;
   ai_auto_triage_enabled?: string;
+  ai_daily_social_enabled?: string;
 }
 
 export type VisaCategoryKey =

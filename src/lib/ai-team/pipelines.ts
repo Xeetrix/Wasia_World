@@ -7,9 +7,17 @@ import {
   upsertCallingQueueRecord,
   upsertMarketingPost,
 } from '../dataStore';
-import { publishOrScheduleMetaPost, type MetaPlatformPublishOutcome } from '../metaHub';
-import { publishToSocialChannel } from '../metaPublisher';
+import type { MetaPlatformPublishOutcome } from '../metaHub';
+import { publishOrScheduleSocialChannel } from '../metaPublisher';
 import { sanitizeExternalUrl } from '../security';
+import {
+  buildDailySocialSlots,
+  buildWeeklySocialBatchSlots,
+  countDailyAutoSocialTasksForDate,
+  DAILY_SOCIAL_AUTO_LIMIT,
+  getDhakaDateString,
+  isDailySocialAutoEnabled,
+} from './socialAutomation';
 import type {
   AiKnowledgeEntry,
   AiTaskRecord,
@@ -47,6 +55,11 @@ export interface PipelineActor {
 
 export interface SocialFactoryMetaBundle {
   pipeline: 'social_content_factory';
+  source?: 'manual' | 'daily_auto' | 'weekly_batch';
+  content_category?: string;
+  suggested_schedule_at?: string;
+  batch_day?: number;
+  batch_id?: string;
   topic: string;
   country: string;
   visaType: string;
@@ -160,17 +173,28 @@ export async function runSocialContentFactoryPipeline(params: {
   country?: string;
   visaType?: string;
   platformFocus?: string;
+  source?: 'manual' | 'daily_auto' | 'weekly_batch';
+  contentCategory?: string;
+  suggestedScheduleAt?: string;
+  batchDay?: number;
+  batchId?: string;
+  formatNoteBn?: string;
+  preloadedSnapshot?: OperationalDataSnapshot;
+  preloadedKnowledgeBase?: AiKnowledgeEntry[];
   actor: PipelineActor;
 }): Promise<{
   task: AiTaskRecord;
   structured: AiStructuredAgentOutput & { meta_bundle: SocialFactoryMetaBundle };
 }> {
-  const [snapshot, aiWorkspace] = await Promise.all([
-    loadOperationalSnapshot(),
-    getAiTeamWorkspaceData(),
-  ]);
+  const [snapshot, knowledgeBase] =
+    params.preloadedSnapshot && params.preloadedKnowledgeBase
+      ? [params.preloadedSnapshot, params.preloadedKnowledgeBase]
+      : await Promise.all([
+          loadOperationalSnapshot(),
+          getAiTeamWorkspaceData().then((w) => w.aiKnowledgeBase),
+        ]);
 
-  const kbEntries = selectRelevantKnowledgeEntries(aiWorkspace.aiKnowledgeBase, {
+  const kbEntries = selectRelevantKnowledgeEntries(knowledgeBase, {
     country: params.country,
     visaType: params.visaType,
     department: 'sales_marketing',
@@ -230,6 +254,11 @@ export async function runSocialContentFactoryPipeline(params: {
 
   const metaBundle: SocialFactoryMetaBundle = {
     pipeline: 'social_content_factory',
+    source: params.source || 'manual',
+    content_category: params.contentCategory || 'ক্যাম্পেইন পোস্ট',
+    suggested_schedule_at: params.suggestedScheduleAt,
+    batch_day: params.batchDay,
+    batch_id: params.batchId,
     topic: params.topic,
     country: params.country || 'Global',
     visaType: params.visaType || 'All Visas',
@@ -276,13 +305,23 @@ export async function runSocialContentFactoryPipeline(params: {
     ],
   };
 
+  const sourcePrefix =
+    params.source === 'daily_auto'
+      ? '[Daily Auto Social]'
+      : params.source === 'weekly_batch'
+      ? `[Weekly Batch · দিন ${params.batchDay || 1}]`
+      : '[Pipeline A · Social Factory]';
+
   const consolidated: AiStructuredAgentOutput & { meta_bundle: SocialFactoryMetaBundle } = {
-    title: `সোশ্যাল কনটেন্ট প্যাকেজ: ${params.topic}`,
-    executive_summary: `Researcher → Planner → Writer → Designer & Video Editor চেইন সম্পন্ন হয়েছে। Facebook ও Instagram-এ প্রকাশযোগ্য ক্যাপশন, ডিজাইন ব্রিফ এবং Reels/Long/Subtitle স্ক্রিপ্ট প্রস্তুত—অ্যাডমিন অনুমোদনের পর সরাসরি Meta-তে পোস্ট বা শিডিউল করা যাবে।`,
+    title:
+      params.source === 'daily_auto'
+        ? `ডেইলি অটো পোস্ট (${params.contentCategory || 'সোশ্যাল'}): ${params.topic}`
+        : `সোশ্যাল কনটেন্ট প্যাকেজ: ${params.topic}`,
+    executive_summary: `Researcher → Planner → Writer → Designer & Video Editor চেইন সম্পন্ন হয়েছে${params.formatNoteBn ? ` (${params.formatNoteBn})` : ''}। Facebook ও Instagram-এ প্রকাশযোগ্য ক্যাপশন, ডিজাইন ব্রিফ এবং Reels/Long/Subtitle স্ক্রিপ্ট প্রস্তুত—অ্যাডমিন অনুমোদনের পর সরাসরি Meta-তে পোস্ট বা শিডিউল করা যাবে।`,
     action_items: [
       'নিচের প্রস্তুতকৃত Facebook/Instagram ক্যাপশন ও তথ্য যাচাই করুন',
-      'পোস্টার বা রিলস অ্যাসেট লিংক (ঐচ্ছিক) যুক্ত করে "অনুমোদন দিন" বাটনে ক্লিক করুন',
-      'অনুমোদনের পর "Meta-তে পোস্ট করুন" বাটনে ক্লিক করে সরাসরি প্রকাশ বা শিডিউল করুন',
+      'পোস্টার বা রিলস অ্যাসেট লিংক (ঐচ্ছিক) যুক্ত করে "অ্যাপ্রুভ করুন" বাটনে ক্লিক করুন',
+      'অনুমোদনের পর "Publish Now to Meta" অথবা "Schedule Date & Time" ব্যবহার করে সরাসরি প্রকাশ বা শিডিউল করুন',
     ],
     risks_or_compliance_flags: [
       ...writerRes.output.risks_or_compliance_flags,
@@ -299,7 +338,7 @@ export async function runSocialContentFactoryPipeline(params: {
     assigned_agent: 'social_media_manager',
     department: 'sales_marketing',
     triggered_by: `${params.actor.name} (${params.actor.email})`,
-    input_summary: `[Pipeline A · Social Factory] ${params.topic}${params.country ? ` · ${params.country}` : ''}${params.visaType ? ` · ${params.visaType}` : ''}`,
+    input_summary: `${sourcePrefix} ${params.topic}${params.country ? ` · ${params.country}` : ''}${params.visaType ? ` · ${params.visaType}` : ''}`,
     output_json: JSON.stringify(consolidated),
     status: 'needs_approval',
     approval_status: 'pending',
@@ -309,12 +348,310 @@ export async function runSocialContentFactoryPipeline(params: {
   await recordAuditLog({
     actor_email: params.actor.email,
     actor_name: params.actor.name,
-    action: 'ai_team.pipeline_social_factory',
+    action:
+      params.source === 'daily_auto'
+        ? 'ai_team.daily_auto_social_post'
+        : 'ai_team.pipeline_social_factory',
     target: savedTask.id,
-    summary: `Ran Pipeline A (Social Content Factory) for "${params.topic}" -> needs_approval`,
+    summary: `Ran ${sourcePrefix} for "${params.topic}" -> needs_approval`,
   });
 
   return { task: savedTask, structured: consolidated };
+}
+
+/**
+ * Daily Automated Social Content Trigger (2 distinct posts/day with strict daily cost guard).
+ * Called by /api/cron/daily-social from Google Apps Script Time-Driven Trigger.
+ */
+export async function runDailyAutoSocialPipeline(params?: {
+  actor?: PipelineActor;
+  ignoreToggle?: boolean;
+}): Promise<{
+  ok: boolean;
+  skipped: boolean;
+  reason?: string;
+  dateBdt: string;
+  dailyLimit: number;
+  generatedTodayBefore: number;
+  generatedNow: number;
+  tasks: AiTaskRecord[];
+}> {
+  const actor: PipelineActor = params?.actor || {
+    email: 'cron@wasiaworld.system',
+    name: 'Apps Script Daily Social Trigger',
+  };
+  const now = new Date();
+  const dateBdt = getDhakaDateString(now);
+
+  const [bundle, aiWorkspace] = await Promise.all([getAdminBundle(), getAiTeamWorkspaceData()]);
+  const generatedTodayBefore = countDailyAutoSocialTasksForDate(aiWorkspace.aiTasks, dateBdt);
+
+  if (!params?.ignoreToggle && !isDailySocialAutoEnabled(bundle.settings)) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'Auto-Generate Daily Post টগল বর্তমানে বন্ধ আছে।',
+      dateBdt,
+      dailyLimit: DAILY_SOCIAL_AUTO_LIMIT,
+      generatedTodayBefore,
+      generatedNow: 0,
+      tasks: [],
+    };
+  }
+
+  if (!isGeminiConfigured()) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: 'সার্ভারে GEMINI_API_KEY কনফিগার করা নেই।',
+      dateBdt,
+      dailyLimit: DAILY_SOCIAL_AUTO_LIMIT,
+      generatedTodayBefore,
+      generatedNow: 0,
+      tasks: [],
+    };
+  }
+
+  const remaining = Math.max(0, DAILY_SOCIAL_AUTO_LIMIT - generatedTodayBefore);
+  if (remaining === 0) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: `আজকের দৈনিক লিমিট (${DAILY_SOCIAL_AUTO_LIMIT}/${DAILY_SOCIAL_AUTO_LIMIT}) ইতিমধ্যেই পূর্ণ হয়েছে।`,
+      dateBdt,
+      dailyLimit: DAILY_SOCIAL_AUTO_LIMIT,
+      generatedTodayBefore,
+      generatedNow: 0,
+      tasks: [],
+    };
+  }
+
+  const snapshot: OperationalDataSnapshot = {
+    countries: bundle.countries,
+    leads: bundle.leads,
+    students: bundle.students,
+    payments: bundle.payments,
+    partnerLedger: bundle.partnerLedger,
+    employees: bundle.employees,
+    attendance: bundle.attendance,
+    aiTasks: aiWorkspace.aiTasks,
+    callingQueue: aiWorkspace.callingQueue,
+  };
+
+  const slots = buildDailySocialSlots({
+    countries: bundle.countries,
+    knowledgeBase: aiWorkspace.aiKnowledgeBase,
+    existingTasks: aiWorkspace.aiTasks,
+    date: now,
+    count: remaining,
+  });
+
+  // Run the remaining daily slots (max 2) in parallel so both complete well within server timeout
+  const settled = await Promise.all(
+    slots.map((slot) =>
+      runSocialContentFactoryPipeline({
+        topic: slot.topic,
+        country: slot.country,
+        visaType: slot.visaType,
+        platformFocus: slot.platformFocus,
+        source: 'daily_auto',
+        contentCategory: slot.contentCategory,
+        suggestedScheduleAt: slot.suggestedScheduleAt,
+        formatNoteBn: slot.formatNoteBn,
+        preloadedSnapshot: snapshot,
+        preloadedKnowledgeBase: aiWorkspace.aiKnowledgeBase,
+        actor,
+      })
+    )
+  );
+
+  const createdTasks = settled.map((s) => s.task);
+
+  await recordAuditLog({
+    actor_email: actor.email,
+    actor_name: actor.name,
+    action: 'ai_team.daily_social_cron',
+    target: dateBdt,
+    summary: `Generated ${createdTasks.length} daily auto social post(s) for ${dateBdt} (total today: ${generatedTodayBefore + createdTasks.length}/${DAILY_SOCIAL_AUTO_LIMIT}).`,
+  });
+
+  return {
+    ok: true,
+    skipped: false,
+    dateBdt,
+    dailyLimit: DAILY_SOCIAL_AUTO_LIMIT,
+    generatedTodayBefore,
+    generatedNow: createdTasks.length,
+    tasks: createdTasks,
+  };
+}
+
+/**
+ * 1-Click Weekly 7-Day Content Batch Generator:
+ * Creates 7 varied posts (Informative, Document Guide, FAQ, Program Update, Compliance, Process, CTA)
+ * with pre-populated suggested publish dates over the next 7 days, saved as individual needs_approval tasks.
+ */
+export async function runWeeklySocialBatchPipeline(params: {
+  focusCountry?: string;
+  focusVisaType?: string;
+  platformFocus?: string;
+  actor: PipelineActor;
+}): Promise<{
+  batchId: string;
+  tasks: AiTaskRecord[];
+}> {
+  const [bundle, aiWorkspace] = await Promise.all([getAdminBundle(), getAiTeamWorkspaceData()]);
+  const snapshot: OperationalDataSnapshot = {
+    countries: bundle.countries,
+    leads: bundle.leads,
+    students: bundle.students,
+    payments: bundle.payments,
+    partnerLedger: bundle.partnerLedger,
+    employees: bundle.employees,
+    attendance: bundle.attendance,
+    aiTasks: aiWorkspace.aiTasks,
+    callingQueue: aiWorkspace.callingQueue,
+  };
+
+  const now = new Date();
+  const batchId = `WKB-${getDhakaDateString(now).replace(/-/g, '')}-${Date.now().toString().slice(-4)}`;
+  const slots = buildWeeklySocialBatchSlots({
+    countries: bundle.countries,
+    knowledgeBase: aiWorkspace.aiKnowledgeBase,
+    focusCountry: params.focusCountry,
+    focusVisaType: params.focusVisaType,
+    platformFocus: params.platformFocus,
+    startDate: now,
+  });
+
+  const planner = getAgentById('content_planner')!;
+  const writer = getAgentById('writer')!;
+  const designer = getAgentById('designer')!;
+  const videoEditor = getAgentById('video_editor_main')!;
+
+  const generateSlotPost = async (slot: (typeof slots)[number]): Promise<AiTaskRecord> => {
+    const kbEntries = selectRelevantKnowledgeEntries(aiWorkspace.aiKnowledgeBase, {
+      country: slot.country,
+      visaType: slot.visaType,
+      department: 'sales_marketing',
+    });
+    const liveCtx = buildDepartmentLiveContext(planner, snapshot, {
+      country: slot.country,
+      visaType: slot.visaType,
+    }).text;
+
+    const writerPrompt = `${liveCtx}
+
+সাপ্তাহিক কনটেন্ট ব্যাচ — দিন ${slot.dayNumber}/৭ (${slot.contentCategory})
+দেশ: ${slot.country}
+ভিসা ক্যাটাগরি: ${slot.visaType}
+প্ল্যাটফর্ম: ${slot.platformFocus}
+প্রস্তাবিত প্রকাশের তারিখ ও সময় (BDT): ${slot.suggestedScheduleAt.replace('T', ' ')}
+ফরম্যাট গাইড: ${slot.formatNoteBn}
+টপিক: ${slot.topic}
+
+Wasia World-এর জন্য সরাসরি Facebook ও Instagram-এ প্রকাশ করার উপযোগী একটি সম্পূর্ণ, বিশ্বাসযোগ্য ও আকর্ষণীয় বাংলা/বাইলিঙ্গুয়াল পোস্ট তৈরি করো।
+- deliverable_text: সরাসরি Meta-তে পোস্ট করার মতো সম্পূর্ণ ক্যাপশন (হুক, মূল পয়েন্ট/তথ্য, স্বচ্ছতার বার্তা, CTA ও হ্যাশট্যাগসহ)। কোনো ভুয়া ভিসা গ্যারান্টি লিখবে না।
+- action_items: ১ম আইটেমে পোস্টার/ভিজ্যুয়াল ডিজাইন ব্রিফ (Midnight Navy #0F1E36 ও Warm Gold #D49B2A থিমে), ২য় আইটেমে ৩০–৪৫ সেকেন্ডের Reels হুক ও শট আইডিয়া, এবং ৩য় আইটেমে কমেন্ট/ইনবক্স ফলো-আপ নির্দেশনা দাও।`;
+
+    const res = await runGeminiStructuredAgent({
+      model: 'fast',
+      systemInstruction: buildAgentSystemInstruction(writer, { knowledgeEntries: kbEntries }),
+      userPrompt: writerPrompt,
+    });
+
+    const caption = res.output.deliverable_text || res.output.executive_summary;
+    const designBrief =
+      res.output.action_items[0] ||
+      `Midnight Navy (#0F1E36) ও Warm Gold (#D49B2A) প্যালেটে "${slot.topic}" শিরোনামে পোস্টার/ক্যারোসেল ডিজাইন।`;
+    const reelsBrief =
+      res.output.action_items[1] ||
+      `৪৫ সেকেন্ডের Reels স্ক্রিপ্ট: ${slot.contentCategory} — ${slot.country} ${slot.visaType}।`;
+
+    const metaBundle: SocialFactoryMetaBundle = {
+      pipeline: 'social_content_factory',
+      source: 'weekly_batch',
+      content_category: slot.contentCategory,
+      suggested_schedule_at: slot.suggestedScheduleAt,
+      batch_day: slot.dayNumber,
+      batch_id: batchId,
+      topic: slot.topic,
+      country: slot.country,
+      visaType: slot.visaType,
+      facebook_caption: caption,
+      instagram_caption: caption,
+      visual_design_brief: designBrief,
+      video_reels_brief: reelsBrief,
+      steps: [
+        {
+          agentId: 'content_planner',
+          agentNameBn: planner.nameBn,
+          title: `দিন ${slot.dayNumber}: ${slot.contentCategory}`,
+          summary: `${slot.formatNoteBn} · প্রস্তাবিত সময়: ${slot.suggestedScheduleAt.replace('T', ' ')}`,
+          deliverable: slot.topic,
+        },
+        {
+          agentId: 'writer',
+          agentNameBn: writer.nameBn,
+          title: res.output.title,
+          summary: res.output.executive_summary,
+          deliverable: caption,
+        },
+        {
+          agentId: 'designer',
+          agentNameBn: designer.nameBn,
+          title: 'ভিজ্যুয়াল ডিজাইন ব্রিফ',
+          summary: designBrief,
+          deliverable: designBrief,
+        },
+        {
+          agentId: 'video_editor_main',
+          agentNameBn: videoEditor.nameBn,
+          title: 'Reels / ভিডিও ব্রিফ',
+          summary: reelsBrief,
+          deliverable: reelsBrief,
+        },
+      ],
+    };
+
+    const consolidated: AiStructuredAgentOutput & { meta_bundle: SocialFactoryMetaBundle } = {
+      title: `দিন ${slot.dayNumber} (${slot.contentCategory}): ${slot.country} ${slot.visaType}`,
+      executive_summary: `${res.output.executive_summary} · প্রস্তাবিত শিডিউল: ${slot.suggestedScheduleAt.replace('T', ' ')} (BDT)।`,
+      action_items: res.output.action_items,
+      risks_or_compliance_flags: res.output.risks_or_compliance_flags,
+      deliverable_text: caption,
+      recommended_next_agent: 'Social Moderator (অ্যাপ্রুভ ও Meta শিডিউলিং)',
+      confidence_note:
+        '৭ দিনের কনটেন্ট ব্যাচের অংশ হিসেবে তৈরি — অ্যাপ্রুভ করে প্রস্তাবিত তারিখে Meta-তে শিডিউল বা এখনই প্রকাশ করুন।',
+      meta_bundle: metaBundle,
+    };
+
+    return upsertAiTaskRecord({
+      assigned_agent: 'social_media_manager',
+      department: 'sales_marketing',
+      triggered_by: `${params.actor.name} (${params.actor.email})`,
+      input_summary: `[Weekly Batch · দিন ${slot.dayNumber}/৭ · ${slot.contentCategory}] ${slot.country} ${slot.visaType} · শিডিউল: ${slot.suggestedScheduleAt.replace('T', ' ')}`,
+      output_json: JSON.stringify(consolidated),
+      status: 'needs_approval',
+      approval_status: 'pending',
+      tokens_or_cost_note: `Weekly Batch ${batchId} · Day ${slot.dayNumber}/7 · ${res.model}`,
+    });
+  };
+
+  // Run in two fast parallel waves (4 + 3) so all 7 posts complete smoothly within server timeout
+  const wave1 = await Promise.all(slots.slice(0, 4).map(generateSlotPost));
+  const wave2 = await Promise.all(slots.slice(4).map(generateSlotPost));
+  const createdTasks = [...wave1, ...wave2];
+
+  await recordAuditLog({
+    actor_email: params.actor.email,
+    actor_name: params.actor.name,
+    action: 'ai_team.pipeline_weekly_social_batch',
+    target: batchId,
+    summary: `Generated 7-day weekly social content batch (${batchId}) with ${createdTasks.length} needs_approval posts.`,
+  });
+
+  return { batchId, tasks: createdTasks };
 }
 
 /**
@@ -372,43 +709,17 @@ export async function publishApprovedSocialTaskToMeta(params: {
   }
 
   const safeImageUrl = sanitizeExternalUrl(params.imageUrl || '');
-  let results: MetaPlatformPublishOutcome[] = [];
 
-  // Use existing metaPublisher.ts for single-platform immediate publishing, and publishOrScheduleMetaPost for multi-platform / scheduled publishing
-  if (params.mode === 'publish_now' && platforms.length === 1) {
-    const tempPost: MarketingPost = {
-      post_id: `MKT-AI-${Date.now().toString().slice(-6)}`,
-      scheduled_date: new Date().toISOString().slice(0, 10),
-      platform: platforms[0],
-      country_focus: metaBundle?.country || 'Global',
-      title,
-      caption_brief: caption,
-      asset_drive_url: safeImageUrl,
-      assigned_to: params.actor.email,
-      status: 'Scheduled',
-      published_link: '',
-    };
-    const outcome = await publishToSocialChannel(tempPost);
-    results = [
-      {
-        platform: platforms[0],
-        ok: outcome.ok,
-        externalPostId: outcome.externalPostId,
-        publishedLink: outcome.publishedLink,
-        message: outcome.log,
-      },
-    ];
-  } else {
-    const publishRes = await publishOrScheduleMetaPost({
-      platforms,
-      facebookCaption: caption,
-      instagramCaption: metaBundle?.instagram_caption || caption,
-      imageUrl: safeImageUrl || undefined,
-      mode: params.mode,
-      scheduledAt: params.scheduledAt,
-    });
-    results = publishRes.results;
-  }
+  // Unified direct Meta publishing & scheduling through metaPublisher.ts
+  const publishRes = await publishOrScheduleSocialChannel({
+    platforms,
+    facebookCaption: caption,
+    instagramCaption: metaBundle?.instagram_caption || caption,
+    imageUrl: safeImageUrl || undefined,
+    mode: params.mode,
+    scheduledAt: params.scheduledAt,
+  });
+  const results = publishRes.results;
 
   const anyOk = results.some((r) => r.ok);
   const firstOk = results.find((r) => r.ok);

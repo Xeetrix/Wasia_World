@@ -1418,3 +1418,63 @@ function sendMorningAttendanceAlert() {
     });
   }
 }
+
+/**
+ * ============================================================================
+ * Daily Auto-Content Trigger (Social Media Studio)
+ * ============================================================================
+ * সেটআপ নির্দেশনা (ফ্রি Google Apps Script Time-Driven Trigger):
+ * ১. Apps Script এডিটরে Project Settings (গিয়ার আইকন) -> Script Properties-এ নিচের ২টি কী সেট করুন:
+ *    - APPS_SCRIPT_SECRET : আপনার সার্ভার/Vercel-এর APPS_SCRIPT_SECRET-এর হুবহু মান
+ *    - SITE_URL           : আপনার ওয়েবসাইটের লাইভ URL (যেমন: https://wasiaworld.com — শেষে '/' ছাড়া)
+ * ২. বাম পাশের মেনু থেকে Triggers (ঘড়ির আইকন) -> "+ Add Trigger" ক্লিক করুন:
+ *    - Choose which function to run : triggerDailySocialContent
+ *    - Select event source          : Time-driven
+ *    - Select type of time based    : Day timer
+ *    - Select time of day           : 9am to 10am (Bangladesh Time)
+ * ৩. Save দিন। AI Team HQ -> Social Media Studio-তে "Auto-Generate Daily Post" টগল ON থাকলে
+ *    প্রতিদিন সকাল ৯টায় স্বয়ংক্রিয়ভাবে ২টি ভিন্ন কনটেন্ট তৈরি হয়ে needs_approval ইনবক্সে জমা হবে।
+ */
+function triggerDailySocialContent() {
+  var props = PropertiesService.getScriptProperties();
+  var secret = String(props.getProperty('APPS_SCRIPT_SECRET') || '').trim();
+  var siteUrl = String(props.getProperty('SITE_URL') || props.getProperty('APP_BASE_URL') || '')
+    .trim()
+    .replace(/\/+$/, '');
+
+  if (!secret) {
+    throw new Error('Script Property "APPS_SCRIPT_SECRET" সেট করা নেই।');
+  }
+  if (!siteUrl) {
+    throw new Error('Script Property "SITE_URL" সেট করা নেই (যেমন: https://your-domain.com)।');
+  }
+
+  var endpoint = siteUrl + '/api/cron/daily-social';
+  var response = UrlFetchApp.fetch(endpoint, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-apps-script-secret': secret,
+    },
+    payload: JSON.stringify({
+      triggeredBy: 'apps_script_daily_trigger',
+      triggeredAt: new Date().toISOString(),
+    }),
+    muteHttpExceptions: true,
+  });
+
+  var code = response.getResponseCode();
+  var bodyText = response.getContentText();
+  Logger.log('[Wasia World Daily Social] HTTP ' + code + ' -> ' + bodyText);
+
+  if (code < 200 || code >= 300) {
+    throw new Error('Daily Social Trigger ব্যর্থ (HTTP ' + code + '): ' + bodyText);
+  }
+
+  try {
+    return JSON.parse(bodyText);
+  } catch (e) {
+    return { ok: true, raw: bodyText };
+  }
+}
+

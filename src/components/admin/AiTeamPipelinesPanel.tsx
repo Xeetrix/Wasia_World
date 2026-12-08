@@ -34,6 +34,11 @@ export interface MetaPublishResultItem {
 
 export interface SocialMetaBundleShape {
   pipeline?: string;
+  source?: 'manual' | 'daily_auto' | 'weekly_batch';
+  content_category?: string;
+  suggested_schedule_at?: string;
+  batch_day?: number;
+  batch_id?: string;
   topic?: string;
   country?: string;
   visaType?: string;
@@ -60,7 +65,12 @@ const SOCIAL_PUBLISHABLE_AGENTS = new Set([
 
 export function isSocialPublishableTask(task: AiTaskRecord): boolean {
   if (SOCIAL_PUBLISHABLE_AGENTS.has(task.assigned_agent)) return true;
-  if (task.department === 'sales_marketing' && task.input_summary.includes('Social Factory')) {
+  if (
+    task.department === 'sales_marketing' &&
+    (task.input_summary.includes('Social Factory') ||
+      task.input_summary.includes('Daily Auto Social') ||
+      task.input_summary.includes('Weekly Batch'))
+  ) {
     return true;
   }
   return task.output_json.includes('"social_content_factory"');
@@ -69,6 +79,12 @@ export function isSocialPublishableTask(task: AiTaskRecord): boolean {
 export function extractSocialCaptionAndLog(task: AiTaskRecord): {
   caption: string;
   publishLogs: NonNullable<SocialMetaBundleShape['meta_publish_log']>;
+  suggestedScheduleAt: string;
+  contentCategory: string;
+  source: SocialMetaBundleShape['source'];
+  batchDay?: number;
+  visualDesignBrief: string;
+  videoReelsBrief: string;
 } {
   try {
     const obj = JSON.parse(task.output_json || '{}') as {
@@ -76,14 +92,33 @@ export function extractSocialCaptionAndLog(task: AiTaskRecord): {
       executive_summary?: string;
       meta_bundle?: SocialMetaBundleShape;
     };
+    const bundle = obj.meta_bundle;
     const caption =
-      obj.meta_bundle?.facebook_caption || obj.deliverable_text || obj.executive_summary || '';
-    const publishLogs = Array.isArray(obj.meta_bundle?.meta_publish_log)
-      ? obj.meta_bundle!.meta_publish_log!
+      bundle?.facebook_caption || obj.deliverable_text || obj.executive_summary || '';
+    const publishLogs = Array.isArray(bundle?.meta_publish_log)
+      ? bundle!.meta_publish_log!
       : [];
-    return { caption, publishLogs };
+    return {
+      caption,
+      publishLogs,
+      suggestedScheduleAt: String(bundle?.suggested_schedule_at || '').slice(0, 16),
+      contentCategory: String(bundle?.content_category || ''),
+      source: bundle?.source,
+      batchDay: bundle?.batch_day,
+      visualDesignBrief: String(bundle?.visual_design_brief || ''),
+      videoReelsBrief: String(bundle?.video_reels_brief || ''),
+    };
   } catch {
-    return { caption: '', publishLogs: [] };
+    return {
+      caption: '',
+      publishLogs: [],
+      suggestedScheduleAt: '',
+      contentCategory: '',
+      source: undefined,
+      batchDay: undefined,
+      visualDesignBrief: '',
+      videoReelsBrief: '',
+    };
   }
 }
 
@@ -97,6 +132,7 @@ interface MetaSocialPublishBoxProps {
   onPublished: (updatedTask?: AiTaskRecord) => Promise<void>;
   onToast: (type: 'ok' | 'err', text: string) => void;
   defaultOpen?: boolean;
+  initialMode?: 'publish_now' | 'schedule';
 }
 
 export function MetaSocialPublishBox({
@@ -106,17 +142,32 @@ export function MetaSocialPublishBox({
   onPublished,
   onToast,
   defaultOpen = false,
+  initialMode,
 }: MetaSocialPublishBoxProps) {
-  const { caption: initialCaption, publishLogs } = extractSocialCaptionAndLog(task);
+  const { caption: initialCaption, publishLogs, suggestedScheduleAt } =
+    extractSocialCaptionAndLog(task);
   const [open, setOpen] = useState(defaultOpen);
   const [fbChecked, setFbChecked] = useState(true);
   const [igChecked, setIgChecked] = useState(false);
-  const [mode, setMode] = useState<'publish_now' | 'schedule'>('publish_now');
-  const [scheduledAt, setScheduledAt] = useState('');
+  const [mode, setMode] = useState<'publish_now' | 'schedule'>(
+    initialMode || (suggestedScheduleAt ? 'schedule' : 'publish_now')
+  );
+  const [scheduledAt, setScheduledAt] = useState(suggestedScheduleAt);
   const [imageUrl, setImageUrl] = useState('');
   const [caption, setCaption] = useState(initialCaption);
   const [submitting, setSubmitting] = useState(false);
   const [lastResults, setLastResults] = useState<MetaPublishResultItem[] | null>(null);
+
+  const latestLog = publishLogs[0];
+  const latestSucceeded = Boolean(latestLog?.results?.some((r) => r.ok));
+
+  const openInMode = (nextMode: 'publish_now' | 'schedule') => {
+    setMode(nextMode);
+    if (nextMode === 'schedule' && !scheduledAt && suggestedScheduleAt) {
+      setScheduledAt(suggestedScheduleAt);
+    }
+    setOpen(true);
+  };
 
   const handlePublish = async (e: FormEvent) => {
     e.preventDefault();
@@ -143,6 +194,7 @@ export function MetaSocialPublishBox({
         task?: AiTaskRecord;
       }>('publish_social_to_meta', {
         taskId: task.id,
+        id: task.id,
         platforms,
         mode,
         scheduledAt: mode === 'schedule' ? scheduledAt : undefined,
@@ -160,8 +212,8 @@ export function MetaSocialPublishBox({
         onToast(
           'ok',
           mode === 'schedule'
-            ? `Meta (${platforms.join(', ')})-এ পোস্ট শিডিউল সম্পন্ন হয়েছে।`
-            : `Meta (${platforms.join(', ')})-এ পোস্ট সফলভাবে প্রকাশিত হয়েছে।`
+            ? `Meta (${platforms.join(', ')})-এ পোস্ট শিডিউল সম্পন্ন ও Marketing শিটে লগ হয়েছে।`
+            : `Meta (${platforms.join(', ')})-এ পোস্ট প্রকাশিত ও Marketing শিটে লগ হয়েছে।`
         );
       }
       await onPublished(res.task);
@@ -173,7 +225,7 @@ export function MetaSocialPublishBox({
   return (
     <div className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <Megaphone className="w-3.5 h-3.5 text-[#D49B2A]" />
           <span className="font-semibold text-[#0F1E36]">Meta সরাসরি প্রকাশ / শিডিউল</span>
           <span className="text-slate-400" aria-hidden="true">
@@ -183,15 +235,60 @@ export function MetaSocialPublishBox({
             Facebook: {metaStatus.facebookConfigured ? 'কানেক্টেড' : 'টোকেন নেই'} · Instagram:{' '}
             {metaStatus.instagramConfigured ? 'কানেক্টেড' : 'টোকেন নেই'}
           </span>
+          {latestLog ? (
+            <>
+              <span className="text-slate-400" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className={`text-[11px] font-medium ${
+                  latestSucceeded ? 'text-[#16A34A]' : 'text-red-700'
+                }`}
+              >
+                {latestSucceeded
+                  ? latestLog.mode === 'schedule'
+                    ? 'Meta-তে Scheduled'
+                    : 'Meta-তে Published'
+                  : 'সর্বশেষ চেষ্টা ব্যর্থ'}
+              </span>
+            </>
+          ) : null}
         </div>
-        <button
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="inline-flex min-h-[32px] items-center gap-1.5 rounded-md bg-[#0F1E36] hover:bg-[#193052] px-3 py-1.5 text-xs font-semibold text-[#F3E5C2] cursor-pointer"
-        >
-          <Send className="w-3 h-3" />
-          <span>{open ? 'প্যানেল বন্ধ করুন' : 'Meta-তে পোস্ট করুন'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => openInMode('publish_now')}
+            className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+              open && mode === 'publish_now'
+                ? 'bg-[#D49B2A] text-[#091324]'
+                : 'bg-[#0F1E36] hover:bg-[#193052] text-[#F3E5C2]'
+            }`}
+          >
+            <Send className="w-3 h-3" />
+            <span>Publish Now to Meta</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => openInMode('schedule')}
+            className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold cursor-pointer ${
+              open && mode === 'schedule'
+                ? 'border-[#0F1E36] bg-[#F8FAFC] text-[#0F1E36]'
+                : 'border-slate-300 bg-white hover:border-[#0F1E36] text-[#0F1E36]'
+            }`}
+          >
+            <CalendarClock className="w-3 h-3" />
+            <span>Schedule Date &amp; Time</span>
+          </button>
+          {open ? (
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="px-2 py-1.5 text-[11px] text-slate-500 hover:text-[#0F1E36] cursor-pointer"
+            >
+              বন্ধ
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {open ? (
@@ -224,7 +321,7 @@ export function MetaSocialPublishBox({
                   mode === 'publish_now' ? 'bg-[#0F1E36] text-[#F3E5C2]' : 'text-slate-600'
                 }`}
               >
-                এখনই পোস্ট
+                Publish Now
               </button>
               <button
                 type="button"
@@ -233,7 +330,7 @@ export function MetaSocialPublishBox({
                   mode === 'schedule' ? 'bg-[#0F1E36] text-[#F3E5C2]' : 'text-slate-600'
                 }`}
               >
-                শিডিউল করুন
+                Schedule Date &amp; Time
               </button>
             </div>
           </div>
