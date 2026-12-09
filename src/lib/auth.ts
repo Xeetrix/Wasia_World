@@ -12,13 +12,23 @@ const globalForAuth = globalThis as unknown as {
   };
 };
 
-function getSessionSecret(): string {
-  if (process.env.ADMIN_SESSION_SECRET && process.env.ADMIN_SESSION_SECRET.length >= 16) {
-    return process.env.ADMIN_SESSION_SECRET;
+export function getSessionSecret(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const explicit = (env.ADMIN_SESSION_SECRET || '').trim();
+  if (explicit.length >= 16) {
+    return explicit;
   }
-  const sharedSecret = (process.env.APPS_SCRIPT_SECRET || process.env.API_SECRET || '').trim();
-  if (sharedSecret.length >= 16) {
-    return crypto.createHash('sha256').update(`gvc-session:${sharedSecret}`).digest('hex');
+  const fallbackMaterial = [
+    (env.APPS_SCRIPT_SECRET || '').trim(),
+    (env.API_SECRET || '').trim(),
+    (env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+    (env.ADMIN_BOOTSTRAP_PIN || '').trim(),
+  ]
+    .filter(Boolean)
+    .join('|');
+  if (fallbackMaterial.length >= 4) {
+    return crypto.createHash('sha256').update(`gvc-session-v2:${fallbackMaterial}`).digest('hex');
   }
   if (!globalForAuth.__gvcSessionSecret) {
     globalForAuth.__gvcSessionSecret = crypto.randomBytes(32).toString('hex');

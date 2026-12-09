@@ -2680,11 +2680,25 @@ export async function getAllEmployeesForAuth(): Promise<Employee[]> {
   const db = loadLocalDb();
   if (isSupabaseConfigured()) {
     employeesInFlight = sbFetchEmployeesRaw()
-      .then((sbEmps) => {
-        if (Array.isArray(sbEmps)) {
+      .then(async (sbEmps) => {
+        if (Array.isArray(sbEmps) && sbEmps.length > 0) {
           const normalized = sbEmps.map(normalizeEmployee);
           employeesCache = { rows: normalized, expiresAt: Date.now() + 30_000 };
           return normalized;
+        }
+        // Before 1-click migration completes, Supabase employees table may be empty:
+        // transparently fall back to Google Sheets Employees so staff login is never locked out.
+        if (isAppsScriptConnected()) {
+          const remoteEmps = await callAppsScriptGet<Array<Record<string, unknown>>>(
+            'Employees',
+            undefined,
+            { noStore: true }
+          );
+          if (Array.isArray(remoteEmps) && remoteEmps.length > 0) {
+            const normalized = remoteEmps.map(normalizeEmployee);
+            employeesCache = { rows: normalized, expiresAt: Date.now() + 30_000 };
+            return normalized;
+          }
         }
         return db.employees;
       })

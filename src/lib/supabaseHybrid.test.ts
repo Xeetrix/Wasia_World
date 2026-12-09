@@ -141,3 +141,21 @@ test('Supabase row mappers preserve JSONB arrays and required fields cleanly', (
   assert.equal(settingRows[0].key, 'company_name');
   assert.equal(settingRows[0].value, 'Wasia World');
 });
+
+test('getSessionSecret stays deterministic across serverless instances even without ADMIN_SESSION_SECRET', async () => {
+  const { getSessionSecret } = await import('./auth');
+  const envA = {
+    APPS_SCRIPT_SECRET: 'short123',
+    SUPABASE_SERVICE_ROLE_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_demo',
+  };
+  const s1 = getSessionSecret(envA);
+  const s2 = getSessionSecret({ ...envA });
+  assert.equal(s1, s2);
+  assert.ok(s1.length >= 32);
+
+  const explicit = getSessionSecret({
+    ADMIN_SESSION_SECRET: 'my-super-secure-session-secret-key-2026',
+  });
+  assert.equal(explicit, 'my-super-secure-session-secret-key-2026');
+});
+

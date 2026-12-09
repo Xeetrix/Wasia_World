@@ -7,7 +7,7 @@ import {
   verifyEnvBootstrapAdmin,
   verifyPin,
 } from '@/lib/auth';
-import { getAllEmployeesForAuth, isAppsScriptConnected, upsertEmployeeRecord } from '@/lib/dataStore';
+import { getAllEmployeesForAuth, isPersistentBackendConnected, upsertEmployeeRecord } from '@/lib/dataStore';
 import { resolvePermissionsForEmployee } from '@/lib/permissions';
 import { sanitizeUserFacingError } from '@/lib/security';
 import { PERMISSION_KEYS } from '@/lib/types';
@@ -21,7 +21,7 @@ export async function GET() {
     {
       ok: true,
       needsClaim,
-      connected: isAppsScriptConnected(),
+      connected: isPersistentBackendConnected(),
     },
     { headers: { 'Cache-Control': 'no-store' } }
   );
