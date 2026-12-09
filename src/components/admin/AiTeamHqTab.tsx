@@ -901,7 +901,7 @@ export function AiTeamHqTab({
           <div>
             <h2 className="text-sm font-semibold text-[#0F1E36]">AI Digital Office</h2>
             <p className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-              {workspace.summary.totalAgents} AI · 3 হিউম্যান
+              {workspace.summary.totalAgents} AI · {workspace.humanStaffDirectory?.length ?? 0} হিউম্যান স্টাফ
             </p>
           </div>
           <button
